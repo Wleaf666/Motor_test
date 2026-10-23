@@ -221,8 +221,8 @@ void Task_host_communication(void* argument)
         // 本工程 FreeRTOS 时基为 1 kHz，10 tick 对应 10 ms。
         osDelay(10);
         // One task owns TX: responses take priority and remain pending while DMA is busy.
-        Host_tx_status = Host_->HasPendingResponse()
-            ? Host_->SendPendingResponse()
+        Host_tx_status = Host_->hasPendingResponse()
+            ? Host_->sendPendingResponse()
             : Host_->SendFeedback(V_feedback.load(std::memory_order_relaxed),
                                  Torque_feedback.load(std::memory_order_relaxed));
     }

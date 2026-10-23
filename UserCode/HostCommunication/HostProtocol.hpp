@@ -72,7 +72,7 @@ static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559,
               "Host protocol requires IEEE 754 binary32");
 
 // Explicit little-endian serialization: no packed structs or unaligned accesses.
-inline void WriteUint32(uint8_t* data, uint32_t value)
+inline void writeUint32(uint8_t* data, uint32_t value)
 {
     for (unsigned index = 0; index < 4; ++index)
     {
@@ -80,7 +80,7 @@ inline void WriteUint32(uint8_t* data, uint32_t value)
     }
 }
 
-inline uint32_t ReadUint32(const uint8_t* data)
+inline uint32_t readUint32(const uint8_t* data)
 {
     return static_cast<uint32_t>(data[0]) |
            (static_cast<uint32_t>(data[1]) << 8U) |
@@ -92,12 +92,12 @@ inline void WriteFloat(uint8_t* data, float value)
 {
     uint32_t bits;
     std::memcpy(&bits, &value, sizeof(bits));
-    WriteUint32(data, bits);
+    writeUint32(data, bits);
 }
 
 inline float ReadFloat(const uint8_t* data)
 {
-    const uint32_t bits = ReadUint32(data);
+    const uint32_t bits = readUint32(data);
     float value;
     std::memcpy(&value, &bits, sizeof(value));
     return value;
@@ -110,7 +110,7 @@ inline void FinishFrame(Frame& frame)
     frame[13] = static_cast<uint8_t>(crc >> 8U);
 }
 
-inline bool DecodeCommand(const Frame& frame, Command& command)
+inline bool decodeCommand(const Frame& frame, Command& command)
 {
     const uint16_t received_crc = static_cast<uint16_t>(frame[12]) |
                                   (static_cast<uint16_t>(frame[13]) << 8U);
@@ -121,8 +121,8 @@ inline bool DecodeCommand(const Frame& frame, Command& command)
     }
 
     Command decoded{static_cast<CommandType>(frame[2]), frame[3], 0, 0.0f};
-    const uint32_t first = ReadUint32(frame.data() + 4);
-    const uint32_t second = ReadUint32(frame.data() + 8);
+    const uint32_t first = readUint32(frame.data() + 4);
+    const uint32_t second = readUint32(frame.data() + 8);
     switch (decoded.type)
     {
     case CommandType::SetVoltage:
@@ -169,7 +169,7 @@ inline bool DecodeCommand(const Frame& frame, Command& command)
     return true;
 }
 
-inline bool EncodeResponse(const Response& response, Frame& frame)
+inline bool encodeResponse(const Response& response, Frame& frame)
 {
     if (!std::isfinite(response.value))
     {
@@ -184,7 +184,7 @@ inline bool EncodeResponse(const Response& response, Frame& frame)
                             (static_cast<uint32_t>(response.torque_enabled) << 8U) |
                             (static_cast<uint32_t>(response.feedback_valid) << 9U) |
                             (static_cast<uint32_t>(response.type) << 16U);
-    WriteUint32(frame.data() + 4, status);
+    writeUint32(frame.data() + 4, status);
     WriteFloat(frame.data() + 8, response.value);
     FinishFrame(frame);
     return true;

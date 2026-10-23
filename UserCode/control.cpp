@@ -111,7 +111,7 @@ void Host_update(float max_voltage)
     using Type = host_protocol::CommandType;
     using Result = host_protocol::Result;
     host_protocol::Command command;
-    if (!Host_->TakeCommand(command))
+    if (!Host_->takeCommand(command))
     {
         return;
     }
@@ -239,6 +239,6 @@ void Host_update(float max_voltage)
     response.torque_enabled = torque_enabled;
     response.feedback_valid = torque_feedback_valid;
     __set_PRIMASK(primask);
-    // TakeCommand reserves this one response slot until DMA accepts the reply.
-    Host_->PublishResponse(response);
+    // takeCommand reserves this one response slot until DMA accepts the reply.
+    Host_->publishResponse(response);
 }

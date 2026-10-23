@@ -25,38 +25,38 @@ bool HostCommunication::Init()
     return true;
 }
 
-bool HostCommunication::TakeCommand(host_protocol::Command& command)
+bool HostCommunication::takeCommand(host_protocol::Command& command)
 {
-    if (HasPendingResponse())
+    if (hasPendingResponse())
     {
         return false;
     }
-    const uint32_t read = CommandRead_.load(std::memory_order_relaxed);
-    if (read == CommandWrite_.load(std::memory_order_acquire))
+    const uint32_t read = command_read_.load(std::memory_order_relaxed);
+    if (read == command_write_.load(std::memory_order_acquire))
     {
         return false;
     }
-    command = Commands_[read % CommandCapacity];
-    CommandRead_.store(read + 1U, std::memory_order_release);
+    command = commands_[read % CommandCapacity];
+    command_read_.store(read + 1U, std::memory_order_release);
     return true;
 }
 
-bool HostCommunication::PublishResponse(const host_protocol::Response& response)
+bool HostCommunication::publishResponse(const host_protocol::Response& response)
 {
-    if (HasPendingResponse() || !host_protocol::EncodeResponse(response, PendingResponse_))
+    if (hasPendingResponse() || !host_protocol::encodeResponse(response, pending_response_))
     {
         return false;
     }
-    ResponsePending_.store(true, std::memory_order_release);
+    response_pending_.store(true, std::memory_order_release);
     return true;
 }
 
-bool HostCommunication::HasPendingResponse() const
+bool HostCommunication::hasPendingResponse() const
 {
-    return ResponsePending_.load(std::memory_order_acquire);
+    return response_pending_.load(std::memory_order_acquire);
 }
 
-HAL_StatusTypeDef HostCommunication::AcquireTx()
+HAL_StatusTypeDef HostCommunication::acquireTx()
 {
     if (TxBusy_.load(std::memory_order_acquire))
     {
@@ -83,26 +83,26 @@ HAL_StatusTypeDef HostCommunication::AcquireTx()
         ? HAL_OK : HAL_BUSY;
 }
 
-HAL_StatusTypeDef HostCommunication::SendPendingResponse()
+HAL_StatusTypeDef HostCommunication::sendPendingResponse()
 {
     if (!Initialized_)
     {
         return HAL_ERROR;
     }
-    if (!HasPendingResponse())
+    if (!hasPendingResponse())
     {
         return HAL_OK;
     }
-    const auto acquired = AcquireTx();
+    const auto acquired = acquireTx();
     if (acquired != HAL_OK)
     {
         return acquired;
     }
-    TxBuffer_ = PendingResponse_;
+    TxBuffer_ = pending_response_;
     const auto status = HAL_UART_Transmit_DMA(huart(), TxBuffer_.data(), TxBuffer_.size());
     if (status == HAL_OK)
     {
-        ResponsePending_.store(false, std::memory_order_release);
+        response_pending_.store(false, std::memory_order_release);
     }
     else
     {
@@ -117,7 +117,7 @@ HAL_StatusTypeDef HostCommunication::SendFeedback(float voltage, float torque)
     {
         return HAL_ERROR;
     }
-    const auto acquired = AcquireTx();
+    const auto acquired = acquireTx();
     if (acquired != HAL_OK)
     {
         return acquired;
@@ -151,19 +151,19 @@ bool HostCommunication::decode(const uint8_t* data)
     host_protocol::Frame frame;
     std::memcpy(frame.data(), data, frame.size());
     host_protocol::Command command;
-    if (!host_protocol::DecodeCommand(frame, command) ||
+    if (!host_protocol::decodeCommand(frame, command) ||
         (command.type == host_protocol::CommandType::SetVoltage &&
          (!std::isfinite(command.value) || command.value < 0.0f || command.value > MaxVoltage_)))
     {
         return false;
     }
-    const uint32_t write = CommandWrite_.load(std::memory_order_relaxed);
-    if (write - CommandRead_.load(std::memory_order_acquire) == CommandCapacity)
+    const uint32_t write = command_write_.load(std::memory_order_relaxed);
+    if (write - command_read_.load(std::memory_order_acquire) == CommandCapacity)
     {
         return false; // Preserve all eight older commands; drop the incoming frame.
     }
-    Commands_[write % CommandCapacity] = command;
-    CommandWrite_.store(write + 1U, std::memory_order_release);
+    commands_[write % CommandCapacity] = command;
+    command_write_.store(write + 1U, std::memory_order_release);
     return true;
 }
 
