@@ -116,7 +116,7 @@ Vtarget = clamp(PIDMotor.calc(T, filtered_torque, Vff_applied), 0, Vmax)
 
 上位机接入要求：
 
-- 本次**不新增操作码、参数 ID、帧字段或 Flash 保存项**，协议仍为版本 01。换算系数 `Torque_per_volt=0.5` 和上限裕量 `Torque_voltage_margin=0.5 V` 均为固件编译期常量；没有查询/修改它们的串口接口，保存按钮也不保存它们。
+- 本次**不新增操作码、参数 ID、帧字段或 Flash 保存项**，协议仍为版本 01。换算系数 `TorquePerVolt=0.5` 和上限裕量 `TorqueVoltageMargin=0.5 V` 均为固件编译期常量；没有查询/修改它们的串口接口，保存按钮也不保存它们。
 - 参数面板可分别显示只读“前馈电压”和“电压目标上限”：前馈为 `min(T/0.5,18)`，非零目标的上限为 `min(前馈+0.5,18)`，零目标两者均为 0。按设备已接受的当前目标计算，不是按 TorqueLimit 直接计算；额外 0.5 V 不加到前馈。不同固件可能有不同标定比例和裕量，不应仅凭协议版本相同推断它们相同。
 - 提示值是计算出的上限，不是测量值，也不是当前实际电压目标；`81` 中的电压仍是实测输出电压。协议没有回传前馈、电压目标或动态上限的新字段。
 - 调低目标或 TorqueLimit 后，下一次 TIM3 计算使用新目标的上限；降低 TorqueLimit 可能先钳位目标，应通过 GetState 刷新目标与提示值。应答表示目标/参数已接受，不代表功率输出已瞬间下降。
@@ -245,7 +245,7 @@ word1 按 float32 读取，具体意义见命令表。匹配应答须同时检�
 
 ## 10. 维护依据与已知接口缺项
 
-接口以 [HostProtocol.hpp](HostProtocol.hpp)、[app_control.cpp](../app_control.cpp)、[Parameters.hpp](../parameters/Parameters.hpp) 和 [app.cpp](../app.cpp) 为依据；驱动缓冲与任务所有权见 [README](README.md)。
+接口以 [HostProtocol.hpp](HostProtocol.hpp)、[control.cpp](../control.cpp)、[Parameters.hpp](../parameters/Parameters.hpp) 和 [app.cpp](../app.cpp) 为依据；驱动缓冲与任务所有权见 [README](README.md)。
 
 当前没有：固件版本查询、控制目标到达判定、手动电压目标查询、独立 PWM 已停状态位、Flash 已保存副本查询、整组参数原子写入、测量时间戳/龄期、自动通信断联停机。这些都不能由上位机根据现有标志自行推断为已实现。
 

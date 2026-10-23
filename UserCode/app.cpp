@@ -12,7 +12,7 @@
 #include "HostCommunication/HostCommunication.hpp"
 #include "parameters/ParameterStorage.hpp"
 #include "torque/FeedbackFilter.hpp"
-#include "app_control.hpp"
+#include "control.hpp"
 #include "app_tasks.hpp"
 
 constexpr float V_in        = 24.0;
@@ -34,17 +34,17 @@ std::atomic<float> V_target{0.0f};
 PIDMotor* V_pid = nullptr;
 ADS1220* ADS1220_ = nullptr;
 HostCommunication* Host_ = nullptr;
-PIDMotor* Torque_pid = nullptr;
-Torque::FeedbackFilter* Torque_filter = nullptr;
-Torque::ParameterStorage* Parameter_store = nullptr;
+PIDMotor* torque_pid = nullptr;
+Torque::FeedbackFilter* torque_filter = nullptr;
+Torque::ParameterStorage* parameter_storage = nullptr;
 
 std::atomic<float> Torque_feedback{0.0f};
-std::atomic<bool> Output_running{false};
-Torque::Parameters Torque_parameters{};
-float Torque_target = 0.0f;
-bool Torque_enabled = false;
-bool Torque_feedback_valid = false;
-bool Output_stopped = true;
+std::atomic<bool> output_running{false};
+Torque::Parameters torque_parameters{};
+float torque_target = 0.0f;
+bool torque_enabled = false;
+bool torque_feedback_valid = false;
+bool output_stopped = true;
 extern "C" uint8_t __torque_parameters_start[];
 extern "C" uint8_t __torque_parameters_size[];
 PIDMotor::Config V_cfg = { .Kp = 5000.0, .Ki = 20.0, .Kd = 0.0, .abs_output_max = PWM_CNT_MAX };
@@ -59,10 +59,10 @@ void ADC_init()
 void PID_init()
 {
     V_pid = new PIDMotor(V_cfg);
-    Torque_pid = new PIDMotor({Torque_parameters.kp, Torque_parameters.ki,
-                               Torque_parameters.kd, MAX_VOUT});
-    Torque_filter = new Torque::FeedbackFilter;
-    Torque_filter->configure(Torque_parameters.process_noise, Torque_parameters.measurement_noise);
+    torque_pid = new PIDMotor({torque_parameters.kp, torque_parameters.ki,
+                               torque_parameters.kd, MAX_VOUT});
+    torque_filter = new Torque::FeedbackFilter;
+    torque_filter->configure(torque_parameters.process_noise, torque_parameters.measurement_noise);
 }
 
 float adc_V;
@@ -77,7 +77,7 @@ void TIM2_Vout_pid_PeriodElapsedCallback(TIM_HandleTypeDef* htim)
     adc_V         = raw_V / ADC_MAX * Vref;
     const float voltage = adc_V * (Rbottom + Rtop) / Rbottom;
     V_feedback.store(voltage, std::memory_order_relaxed);
-    if (!Output_running.load(std::memory_order_acquire))
+    if (!output_running.load(std::memory_order_acquire))
     {
         __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_1, 0U);
         return;
@@ -89,37 +89,37 @@ void TIM2_Vout_pid_PeriodElapsedCallback(TIM_HandleTypeDef* htim)
 
 constexpr float Vrange      = 0.0075f * 128;
 constexpr float TorqueRange = 20.0f;
-constexpr float Torque_per_volt = 0.5f; // Temporary calibration: N.m per volt.
-constexpr float Torque_voltage_margin = 0.5f; // Extra PID correction headroom in volts.
+constexpr float TorquePerVolt = 0.5f; // Temporary calibration: N.m per volt.
+constexpr float TorqueVoltageMargin = 0.5f; // Extra PID correction headroom in volts.
 
 void TIM3_Torque_pid_PeriodElapsedCallback(TIM_HandleTypeDef* htim)
 {
     (void)htim;
-    if (!Torque_enabled || !Torque_feedback_valid ||
-        !Output_running.load(std::memory_order_acquire))
+    if (!torque_enabled || !torque_feedback_valid ||
+        !output_running.load(std::memory_order_acquire))
     {
         return;
     }
-    if (Torque_target == 0.0f)
+    if (torque_target == 0.0f)
     {
-        Torque_pid->reset();
-        Torque_pid->setOutputMax(0.0f);
+        torque_pid->reset();
+        torque_pid->setOutputMax(0.0f);
         V_target.store(0.0f, std::memory_order_relaxed);
         return;
     }
     // Bound before division so even a very large finite target cannot overflow.
-    const float feedforward = std::min(Torque_target, MAX_VOUT * Torque_per_volt) / Torque_per_volt;
-    const float voltage_limit = std::min(feedforward + Torque_voltage_margin, MAX_VOUT);
-    Torque_pid->setOutputMax(voltage_limit);
+    const float feedforward = std::min(torque_target, MAX_VOUT * TorquePerVolt) / TorquePerVolt;
+    const float voltage_limit = std::min(feedforward + TorqueVoltageMargin, MAX_VOUT);
+    torque_pid->setOutputMax(voltage_limit);
     // Use the driver's feedforward and anti-windup, with unchanged discrete gains.
-    const float voltage = Torque_pid->calc(Torque_target,
+    const float voltage = torque_pid->calc(torque_target,
                                           Torque_feedback.load(std::memory_order_relaxed),
                                           feedforward);
     if (!std::isfinite(voltage))
     {
-        Torque_enabled = false;
-        Torque_pid->reset();
-        Output_running.store(false, std::memory_order_release);
+        torque_enabled = false;
+        torque_pid->reset();
+        output_running.store(false, std::memory_order_release);
         V_target.store(0.0f, std::memory_order_relaxed);
         return;
     }
@@ -200,11 +200,11 @@ void Task_get_torque(void* argument)
         const auto status = ADS1220_->Update();
         if (status == ADS1220::Status::Ok)
         {
-            UpdateTorqueFeedback((ADS1220_->GetGainVoltage() - TorqueV_feedback_bias) / Vrange * TorqueRange);
+            Control::updateTorqueFeedback((ADS1220_->GetGainVoltage() - TorqueV_feedback_bias) / Vrange * TorqueRange);
         }
         else if (status != ADS1220::Status::NotReady)
         {
-            InvalidateTorqueFeedback();
+            Control::invalidateTorqueFeedback();
         }
         osDelay(1);
     }
@@ -233,11 +233,11 @@ extern "C" void Init(void* argument)
     (void)argument;
     /* 初始化代码 */
     Host_ = new HostCommunication(&huart3, MAX_VOUT);
-    Parameter_store = new Torque::ParameterStorage(
+    parameter_storage = new Torque::ParameterStorage(
         reinterpret_cast<std::uintptr_t>(__torque_parameters_start),
         reinterpret_cast<std::uintptr_t>(__torque_parameters_size));
     // Defaults apply only when no valid stored record exists; never restore target or enable.
-    Parameter_store->load(Torque_parameters);
+    parameter_storage->load(torque_parameters);
     if (!ADS1220_init())
     {
         osThreadExit();
@@ -255,14 +255,14 @@ extern "C" void Init(void* argument)
     PID_init();
     if (!TIM_init())
     {
-        StopOutput();
+        Control::stopOutput();
         osThreadExit();
         return;
     }
 
     if (!Tasks_init())
     {
-        StopOutput();
+        Control::stopOutput();
     }
 
     /* 初始化完成后退出线程 */
