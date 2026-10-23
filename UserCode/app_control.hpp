@@ -5,7 +5,7 @@
 class PIDMotor;
 class HostCommunication;
 class TorqueFeedback;
-namespace torque
+namespace Torque
 {
 struct Parameters;
 class ParameterStorage;
@@ -17,8 +17,8 @@ extern PIDMotor* V_pid;
 extern PIDMotor* Torque_pid;
 extern HostCommunication* Host_;
 extern TorqueFeedback* Torque_filter;
-extern torque::ParameterStorage* Parameter_store;
-extern torque::Parameters Torque_parameters;
+extern Torque::ParameterStorage* Parameter_store;
+extern Torque::Parameters Torque_parameters;
 extern std::atomic<float> V_target;
 extern std::atomic<float> Torque_feedback;
 extern std::atomic<bool> Output_running;

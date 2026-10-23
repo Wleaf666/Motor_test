@@ -5,7 +5,7 @@
 #include "task.h"
 #include "ADS1220/ADS1220.hpp"
 #include "HostCommunication/HostCommunication.hpp"
-#include "Parameters/ParameterStorage.hpp"
+#include "parameters/ParameterStorage.hpp"
 #include "Torque/TorqueFeedback.hpp"
 #include "pid_motor.hpp"
 
@@ -15,7 +15,7 @@ constexpr uint32_t Host_task_stack_bytes = 512U;
 // Objects and both existing business tasks' stacks/control blocks share the boot arena.
 // This avoids exhausting the separate 3 KB RTOS heap while Init is still alive.
 static_assert(sizeof(ADS1220) + 2U * sizeof(PIDMotor) + sizeof(HostCommunication) +
-                  sizeof(TorqueFeedback) + sizeof(torque::ParameterStorage) +
+                  sizeof(TorqueFeedback) + sizeof(Torque::ParameterStorage) +
                   Torque_task_stack_bytes + Host_task_stack_bytes + 2U * sizeof(StaticTask_t) +
                   2U * sizeof(osThreadAttr_t) + alignof(HostCommunication) - 1U +
                   12U * (alignof(std::max_align_t) - 1U) <= 4096U);

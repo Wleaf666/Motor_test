@@ -1,7 +1,7 @@
 #include "app_control.hpp"
 
 #include "HostCommunication/HostCommunication.hpp"
-#include "Parameters/ParameterStorage.hpp"
+#include "parameters/ParameterStorage.hpp"
 #include "Torque/TorqueFeedback.hpp"
 #include "pid_motor.hpp"
 #include "tim.h"
@@ -44,7 +44,7 @@ bool StartOutput()
     return true;
 }
 
-void ApplyParameters(const torque::Parameters& parameters, float max_voltage)
+void ApplyParameters(const Torque::Parameters& parameters, float max_voltage)
 {
     const bool noise_changed = parameters.process_noise != Torque_parameters.process_noise ||
                                parameters.measurement_noise != Torque_parameters.measurement_noise;
@@ -61,7 +61,7 @@ void ApplyParameters(const torque::Parameters& parameters, float max_voltage)
     __set_PRIMASK(primask);
 }
 
-bool ParameterValue(torque::Parameters& parameters, uint32_t id, float*& value)
+bool ParameterValue(Torque::Parameters& parameters, uint32_t id, float*& value)
 {
     using Id = host_protocol::ParameterId;
     switch (static_cast<Id>(id))
@@ -203,7 +203,7 @@ void Host_update(float max_voltage)
         else
         {
             *value = command.value;
-            if (!torque::IsValid(parameters))
+            if (!Torque::isValid(parameters))
             {
                 response.result = Result::InvalidValue;
             }
@@ -222,9 +222,9 @@ void Host_update(float max_voltage)
         }
         else
         {
-            const auto status = Parameter_store->Save(Torque_parameters, true);
+            const auto status = Parameter_store->save(Torque_parameters, true);
             response.value = static_cast<float>(status);
-            if (status != torque::ParameterStorage::Status::Ok) response.result = Result::StorageError;
+            if (status != Torque::ParameterStorage::Status::Ok) response.result = Result::StorageError;
         }
         break;
     case Type::GetState:

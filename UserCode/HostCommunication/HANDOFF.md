@@ -245,7 +245,7 @@ word1 按 float32 读取，具体意义见命令表。匹配应答须同时检�
 
 ## 10. 维护依据与已知接口缺项
 
-接口以 [HostProtocol.hpp](HostProtocol.hpp)、[app_control.cpp](../app_control.cpp)、[TorqueParameters.hpp](../Parameters/TorqueParameters.hpp) 和 [app.cpp](../app.cpp) 为依据；驱动缓冲与任务所有权见 [README](README.md)。
+接口以 [HostProtocol.hpp](HostProtocol.hpp)、[app_control.cpp](../app_control.cpp)、[Parameters.hpp](../parameters/Parameters.hpp) 和 [app.cpp](../app.cpp) 为依据；驱动缓冲与任务所有权见 [README](README.md)。
 
 当前没有：固件版本查询、控制目标到达判定、手动电压目标查询、独立 PWM 已停状态位、Flash 已保存副本查询、整组参数原子写入、测量时间戳/龄期、自动通信断联停机。这些都不能由上位机根据现有标志自行推断为已实现。
 

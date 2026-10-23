@@ -7,7 +7,7 @@
 #include <cstring>
 #include <limits>
 
-namespace torque
+namespace Torque
 {
 namespace
 {
@@ -27,7 +27,7 @@ static_assert(FLASH_PAGE_SIZE == 2048U, "Storage layout requires G431 2 KB pages
 #error "ParameterStorage is for the single-bank STM32G431 only"
 #endif
 
-void Write32(uint8_t* data, uint32_t value)
+void writeUint32(uint8_t* data, uint32_t value)
 {
     for (unsigned index = 0; index < 4; ++index)
     {
@@ -35,91 +35,91 @@ void Write32(uint8_t* data, uint32_t value)
     }
 }
 
-uint32_t Read32(const uint8_t* data)
+uint32_t readUint32(const uint8_t* data)
 {
     return static_cast<uint32_t>(data[0]) | (static_cast<uint32_t>(data[1]) << 8U) |
            (static_cast<uint32_t>(data[2]) << 16U) | (static_cast<uint32_t>(data[3]) << 24U);
 }
 
-void WriteFloat(uint8_t* data, float value)
+void writeFloat(uint8_t* data, float value)
 {
     uint32_t bits;
     std::memcpy(&bits, &value, sizeof(bits));
-    Write32(data, bits);
+    writeUint32(data, bits);
 }
 
-float ReadFloat(const uint8_t* data)
+float readFloat(const uint8_t* data)
 {
-    const uint32_t bits = Read32(data);
+    const uint32_t bits = readUint32(data);
     float value;
     std::memcpy(&value, &bits, sizeof(value));
     return value;
 }
 
-uint32_t Checksum(const Record& record)
+uint32_t checksum(const Record& record)
 {
     const uint32_t crc = RecordCrc::calc(record.data(), PayloadEnd);
     return crc | ((crc ^ 0xFFFFU) << 16U);
 }
 
-Record Encode(const Parameters& parameters, uint32_t generation)
+Record encode(const Parameters& parameters, uint32_t generation)
 {
     Record record;
-    Write32(record.data(), Magic);
-    Write32(record.data() + 4, Version);
-    Write32(record.data() + 8, generation);
-    Write32(record.data() + 12, PayloadSize);
-    WriteFloat(record.data() + 16, parameters.kp);
-    WriteFloat(record.data() + 20, parameters.ki);
-    WriteFloat(record.data() + 24, parameters.kd);
-    WriteFloat(record.data() + 28, parameters.process_noise);
-    WriteFloat(record.data() + 32, parameters.measurement_noise);
-    WriteFloat(record.data() + 36, parameters.torque_limit);
-    Write32(record.data() + PayloadEnd, Checksum(record));
-    Write32(record.data() + PayloadEnd + 4U, Commit);
+    writeUint32(record.data(), Magic);
+    writeUint32(record.data() + 4, Version);
+    writeUint32(record.data() + 8, generation);
+    writeUint32(record.data() + 12, PayloadSize);
+    writeFloat(record.data() + 16, parameters.kp);
+    writeFloat(record.data() + 20, parameters.ki);
+    writeFloat(record.data() + 24, parameters.kd);
+    writeFloat(record.data() + 28, parameters.process_noise);
+    writeFloat(record.data() + 32, parameters.measurement_noise);
+    writeFloat(record.data() + 36, parameters.torque_limit);
+    writeUint32(record.data() + PayloadEnd, checksum(record));
+    writeUint32(record.data() + PayloadEnd + 4U, Commit);
     return record;
 }
 } // namespace
 
-bool ParameterStorage::CheckLayout() const
+bool ParameterStorage::checkLayout() const
 {
     const std::uintptr_t flash_end = static_cast<std::uintptr_t>(FLASH_BASE) + FLASH_SIZE;
-    return RegionSize_ == 2U * FLASH_PAGE_SIZE && FLASH_SIZE >= RegionSize_ &&
-           RegionStart_ == flash_end - RegionSize_;
+    return region_size_ == 2U * FLASH_PAGE_SIZE && FLASH_SIZE >= region_size_ &&
+           region_start_ == flash_end - region_size_;
 }
 
-bool ParameterStorage::ReadSlot(unsigned slot, Parameters& parameters, uint32_t& generation) const
+bool ParameterStorage::readSlot(unsigned slot, Parameters& parameters, uint32_t& generation) const
 {
     Record record;
-    std::memcpy(record.data(), reinterpret_cast<const void*>(RegionStart_ + slot * FLASH_PAGE_SIZE),
+    std::memcpy(record.data(), reinterpret_cast<const void*>(region_start_ + slot * FLASH_PAGE_SIZE),
                 record.size());
-    if (Read32(record.data()) != Magic || Read32(record.data() + 4) != Version ||
-        Read32(record.data() + 12) != PayloadSize ||
-        Read32(record.data() + PayloadEnd + 4U) != Commit ||
-        Read32(record.data() + PayloadEnd) != Checksum(record))
+    if (readUint32(record.data()) != Magic || readUint32(record.data() + 4) != Version ||
+        readUint32(record.data() + 12) != PayloadSize ||
+        readUint32(record.data() + PayloadEnd + 4U) != Commit ||
+        readUint32(record.data() + PayloadEnd) != checksum(record))
     {
         return false;
     }
-    const Parameters candidate{ReadFloat(record.data() + 16), ReadFloat(record.data() + 20),
-                               ReadFloat(record.data() + 24), ReadFloat(record.data() + 28),
-                               ReadFloat(record.data() + 32), ReadFloat(record.data() + 36)};
-    if (!IsValid(candidate))
+    const Parameters candidate{readFloat(record.data() + 16), readFloat(record.data() + 20),
+                               readFloat(record.data() + 24), readFloat(record.data() + 28),
+                               readFloat(record.data() + 32), readFloat(record.data() + 36)};
+    if (!isValid(candidate))
     {
         return false;
     }
     parameters = candidate;
-    generation = Read32(record.data() + 8);
+    generation = readUint32(record.data() + 8);
     return true;
 }
 
-int ParameterStorage::FindLatest(Parameters& parameters, uint32_t& generation) const
+int ParameterStorage::findLatest(Parameters& parameters, uint32_t& generation) const
 {
     int latest = -1;
     for (unsigned slot = 0; slot < 2; ++slot)
     {
         Parameters candidate;
         uint32_t candidate_generation;
-        if (!ReadSlot(slot, candidate, candidate_generation))
+        if (!readSlot(slot, candidate, candidate_generation))
         {
             continue;
         }
@@ -135,37 +135,37 @@ int ParameterStorage::FindLatest(Parameters& parameters, uint32_t& generation) c
     return latest;
 }
 
-ParameterStorage::Status ParameterStorage::Load(Parameters& parameters) const
+ParameterStorage::Status ParameterStorage::load(Parameters& parameters) const
 {
-    if (!CheckLayout())
+    if (!checkLayout())
     {
         return Status::InvalidLayout;
     }
     uint32_t generation = 0;
-    return FindLatest(parameters, generation) < 0 ? Status::NotFound : Status::Ok;
+    return findLatest(parameters, generation) < 0 ? Status::NotFound : Status::Ok;
 }
 
-ParameterStorage::Status ParameterStorage::Save(const Parameters& parameters, bool output_stopped)
+ParameterStorage::Status ParameterStorage::save(const Parameters& parameters, bool output_stopped)
 {
     if (!output_stopped)
     {
         return Status::OutputActive;
     }
-    if (!CheckLayout())
+    if (!checkLayout())
     {
         return Status::InvalidLayout;
     }
-    if (!IsValid(parameters))
+    if (!isValid(parameters))
     {
         return Status::InvalidParameters;
     }
 
     Parameters previous;
     uint32_t generation = 0;
-    const int latest = FindLatest(previous, generation);
+    const int latest = findLatest(previous, generation);
     const unsigned destination = latest < 0 ? 0U : static_cast<unsigned>(latest) ^ 1U;
-    const std::uintptr_t address = RegionStart_ + destination * FLASH_PAGE_SIZE;
-    const Record record = Encode(parameters, generation + 1U);
+    const std::uintptr_t address = region_start_ + destination * FLASH_PAGE_SIZE;
+    const Record record = encode(parameters, generation + 1U);
 
     if (HAL_FLASH_Unlock() != HAL_OK)
     {
@@ -211,4 +211,4 @@ ParameterStorage::Status ParameterStorage::Save(const Parameters& parameters, bo
     }
     return result;
 }
-} // namespace torque
+} // namespace Torque

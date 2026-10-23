@@ -10,7 +10,7 @@
 
 #include "ADS1220/ADS1220.hpp"
 #include "HostCommunication/HostCommunication.hpp"
-#include "Parameters/ParameterStorage.hpp"
+#include "parameters/ParameterStorage.hpp"
 #include "Torque/TorqueFeedback.hpp"
 #include "app_control.hpp"
 #include "app_tasks.hpp"
@@ -36,11 +36,11 @@ ADS1220* ADS1220_ = nullptr;
 HostCommunication* Host_ = nullptr;
 PIDMotor* Torque_pid = nullptr;
 TorqueFeedback* Torque_filter = nullptr;
-torque::ParameterStorage* Parameter_store = nullptr;
+Torque::ParameterStorage* Parameter_store = nullptr;
 
 std::atomic<float> Torque_feedback{0.0f};
 std::atomic<bool> Output_running{false};
-torque::Parameters Torque_parameters{};
+Torque::Parameters Torque_parameters{};
 float Torque_target = 0.0f;
 bool Torque_enabled = false;
 bool Torque_feedback_valid = false;
@@ -233,11 +233,11 @@ extern "C" void Init(void* argument)
     (void)argument;
     /* 初始化代码 */
     Host_ = new HostCommunication(&huart3, MAX_VOUT);
-    Parameter_store = new torque::ParameterStorage(
+    Parameter_store = new Torque::ParameterStorage(
         reinterpret_cast<std::uintptr_t>(__torque_parameters_start),
         reinterpret_cast<std::uintptr_t>(__torque_parameters_size));
     // Defaults apply only when no valid stored record exists; never restore target or enable.
-    Parameter_store->Load(Torque_parameters);
+    Parameter_store->load(Torque_parameters);
     if (!ADS1220_init())
     {
         osThreadExit();

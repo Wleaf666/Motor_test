@@ -2,7 +2,7 @@
 
 #include <cmath>
 
-namespace torque
+namespace Torque
 {
 /** Persistent tuning: discrete PIDMotor gains, per-sample Kalman noise and torque limit. */
 struct Parameters
@@ -16,7 +16,7 @@ struct Parameters
 };
 
 // Hardware-dependent safe limits and stability are not established by this numeric check.
-inline bool IsValid(const Parameters& parameters)
+inline bool isValid(const Parameters& parameters)
 {
     return std::isfinite(parameters.kp) && parameters.kp >= 0.0f &&
            std::isfinite(parameters.ki) && parameters.ki >= 0.0f &&
@@ -25,4 +25,4 @@ inline bool IsValid(const Parameters& parameters)
            std::isfinite(parameters.measurement_noise) && parameters.measurement_noise > 0.0f &&
            std::isfinite(parameters.torque_limit) && parameters.torque_limit > 0.0f;
 }
-} // namespace torque
+} // namespace Torque
