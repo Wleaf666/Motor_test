@@ -11,7 +11,7 @@
 #include "ADS1220/ADS1220.hpp"
 #include "HostCommunication/HostCommunication.hpp"
 #include "parameters/ParameterStorage.hpp"
-#include "Torque/TorqueFeedback.hpp"
+#include "torque/FeedbackFilter.hpp"
 #include "app_control.hpp"
 #include "app_tasks.hpp"
 
@@ -35,7 +35,7 @@ PIDMotor* V_pid = nullptr;
 ADS1220* ADS1220_ = nullptr;
 HostCommunication* Host_ = nullptr;
 PIDMotor* Torque_pid = nullptr;
-TorqueFeedback* Torque_filter = nullptr;
+Torque::FeedbackFilter* Torque_filter = nullptr;
 Torque::ParameterStorage* Parameter_store = nullptr;
 
 std::atomic<float> Torque_feedback{0.0f};
@@ -61,8 +61,8 @@ void PID_init()
     V_pid = new PIDMotor(V_cfg);
     Torque_pid = new PIDMotor({Torque_parameters.kp, Torque_parameters.ki,
                                Torque_parameters.kd, MAX_VOUT});
-    Torque_filter = new TorqueFeedback;
-    Torque_filter->Configure(Torque_parameters.process_noise, Torque_parameters.measurement_noise);
+    Torque_filter = new Torque::FeedbackFilter;
+    Torque_filter->configure(Torque_parameters.process_noise, Torque_parameters.measurement_noise);
 }
 
 float adc_V;

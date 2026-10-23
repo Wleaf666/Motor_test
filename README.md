@@ -24,7 +24,7 @@
 | `UserCode/ADS1220/` | 外部 ADC 驱动及使用案例 |
 | `UserCode/HostCommunication/` | 上位机协议、CRC 校验和 UART DMA 收发 |
 | `UserCode/parameters/` | 扭矩 PID、卡尔曼 Q/R 与目标上限的双页 Flash 存储接口 |
-| `UserCode/Torque/` | 复用 Math::EKF 的扭矩幅值滤波适配 |
+| `UserCode/torque/` | 复用 Math::EKF 的扭矩幅值滤波适配 |
 | `UserCode/arena.cpp` | 全局 C++ `new` 使用的 4 KB 静态线性分配区；支持 DMA 类对象的 C++17 对齐分配，单块内存不回收 |
 | `Modules/BasicComponents/` | Git 子模块，由 cpkg 管理组件依赖 |
 | `Drivers/`、`Middlewares/` | STM32 HAL、CMSIS、FreeRTOS |
@@ -77,7 +77,7 @@ ADS1220 当前使用 AIN0-AIN1 差分输入、128 倍增益、正常模式 20 SP
 | `TIM3_Torque_pid_PeriodElapsedCallback` | 已启用且反馈有效时，调用 cpkg `PIDMotor::calc(ref, fdb, ff)`；前馈与动态电压上限按目标扭矩计算 |
 | `Task_host_communication` | 每轮延时 10 tick，优先发送命令应答，没有待发应答时上传测量反馈；DMA 忙时保留应答、跳过反馈 |
 
-ADS1220 的 `Update()` 未就绪时立即返回 `NotReady`；就绪后仍使用同步 HAL SPI 收发。它不等待一次 ADC 转换，不意味着整个驱动都是异步接口。采样任务只在读取成功时发布新测量值。
+ADS1220 的 `update()` 未就绪时立即返回 `NotReady`；就绪后仍使用同步 HAL SPI 收发。它不等待一次 ADC 转换，不意味着整个驱动都是异步接口。采样任务只在读取成功时发布新测量值。
 
 扭矩 PID 的 `Kp/Ki/Kd` 直接交给 `PIDMotor`，采样周期已融入离散参数，不额外乘除 `dt`。TIM3 的 100 Hz 不等于传感器新数据率：当前驱动在 Normal20 下至少等待 57 ms 后才再次读取，卡尔曼只处理新读数。默认 `Kp=1, Ki=0, Kd=0, Q=0.01, R=0.01, TorqueLimit=3` 仅是起始调试值，不是已实板整定的稳定性保证。
 
@@ -141,14 +141,14 @@ cmake --build --preset Debug
 | 扭矩比例或零点异常 | `Vrange`、`TorqueRange`、ADS1220 增益与参考电压；启动时是否有载荷 |
 | 上位机收不到数据 | USART3 引脚、电平、115200 8N1、校准是否结束、UART/DMA IRQ 和回调注册开关 |
 | 控制命令无效 | CRC、帧类型、保留字段及 0～18 V 范围；坏帧会被丢弃，不修改目标 |
-| 反馈值长时间不变 | 查看 `Update()`/HAL 状态和真实采样链路；应答提供 `feedback_valid`，但不携带数据龄期，不能据此替代传感器健康诊断 |
+| 反馈值长时间不变 | 查看 `update()`/HAL 状态和真实采样链路；应答提供 `feedback_valid`，但不携带数据龄期，不能据此替代传感器健康诊断 |
 | 添加业务源文件 | 放入 `UserCode` 后重新执行 CMake 配置；源码通过目录扫描加入目标 |
 
 板级配置以 `.ioc` 为准，通过 CubeMX 修改；业务逻辑放在 `UserCode`。避免在 CubeMX 自动生成区直接添加不可再生的代码。
 
 ## 扭矩反馈滤波
 
-`UserCode/Torque/TorqueFeedback.hpp` 是 cpkg `Math::EKF` 的一维应用适配：对无载归零后的扭矩取绝对值，再执行随机游走模型的预测和测量修正，不自写卡尔曼算法。只在 ADS1220 成功提供新样本时更新；TIM3 不能反复把缓存当作新测量更新滤波器。
+`UserCode/torque/FeedbackFilter.hpp` 是 cpkg `Math::EKF` 的一维应用适配：对无载归零后的扭矩取绝对值，再执行随机游走模型的预测和测量修正，不自写卡尔曼算法。只在 ADS1220 成功提供新样本时更新；TIM3 不能反复把缓存当作新测量更新滤波器。
 
 `Q` 表示每个新样本的过程方差，`R` 表示测量方差，均使用扭矩工程单位的平方；它们不是截止频率，也不按 `dt` 换算。提高 Q 倾向于跟随新测量，提高 R 倾向于更平滑。首次有效样本用于初始化估计；修改 Q/R 后用下一个新样本重新初始化。滤波失败不发布非有限数。
 

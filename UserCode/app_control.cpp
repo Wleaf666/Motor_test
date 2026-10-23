@@ -2,7 +2,7 @@
 
 #include "HostCommunication/HostCommunication.hpp"
 #include "parameters/ParameterStorage.hpp"
-#include "Torque/TorqueFeedback.hpp"
+#include "torque/FeedbackFilter.hpp"
 #include "pid_motor.hpp"
 #include "tim.h"
 #include <algorithm>
@@ -51,7 +51,7 @@ void ApplyParameters(const Torque::Parameters& parameters, float max_voltage)
     Torque_parameters = parameters; // Same task owns configuration and the Kalman estimator.
     if (noise_changed)
     {
-        Torque_filter->Configure(parameters.process_noise, parameters.measurement_noise);
+        Torque_filter->configure(parameters.process_noise, parameters.measurement_noise);
     }
     const uint32_t primask = __get_PRIMASK();
     __disable_irq();
@@ -92,7 +92,7 @@ void InvalidateTorqueFeedback()
 void UpdateTorqueFeedback(float signed_torque)
 {
     float filtered;
-    if (Torque_filter->Update(signed_torque, filtered))
+    if (Torque_filter->update(signed_torque, filtered))
     {
         Torque_feedback.store(filtered, std::memory_order_relaxed);
         const uint32_t primask = __get_PRIMASK();
