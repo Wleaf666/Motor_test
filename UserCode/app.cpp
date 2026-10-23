@@ -13,7 +13,7 @@
 #include "parameters/ParameterStorage.hpp"
 #include "torque/FeedbackFilter.hpp"
 #include "control.hpp"
-#include "app_tasks.hpp"
+#include "tasks.hpp"
 
 constexpr float V_in        = 24.0;
 constexpr float PWM_CNT_MAX = 3599 * 0.9;
@@ -260,7 +260,7 @@ extern "C" void Init(void* argument)
         return;
     }
 
-    if (!Tasks_init())
+    if (!Tasks::init())
     {
         Control::stopOutput();
     }
