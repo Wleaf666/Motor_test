@@ -90,7 +90,7 @@ void TIM2_Vout_pid_PeriodElapsedCallback(TIM_HandleTypeDef* htim)
 constexpr float Vrange      = 0.0075f * 128;
 constexpr float TorqueRange = 20.0f;
 constexpr float TorquePerVolt = 0.5f; // Temporary calibration: N.m per volt.
-constexpr float TorqueVoltageMargin = 0.5f; // Extra PID correction headroom in volts.
+constexpr float TorqueVoltageMargin = 1.5f; // Extra PID correction headroom in volts.
 
 void TIM3_Torque_pid_PeriodElapsedCallback(TIM_HandleTypeDef* htim)
 {
