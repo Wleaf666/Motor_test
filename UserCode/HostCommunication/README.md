@@ -114,9 +114,9 @@ word1 是应用返回的有限 float32 数值：
 
 `tests/host_communication/communication.cpp` 使用真实协议、`UartRxSync` 和 DMA 缓冲类型，配合模拟 HAL；覆盖独立生成的命令/应答黄金帧、逐位 CRC 损坏、全部参数 ID、保留字段、实际 FIFO8 顺序和溢出、单待发应答背压、HAL 提交失败重试、RX 恢复、TX 缓冲区所有权，以及 DMA 计数/TC 分阶段的回调丢失恢复、活动帧保护和中止失败保留。另执行实际发送任务的临时冒烟场景：连续丢弃 100 次 TX 完成回调、后接查询获得应答并恢复反馈；这是主机模拟，不是 USB 串口或实板证明。应用层控制、参数边界和 Flash 行为由应用/参数测试负责。
 
-已使用 WSL g++ 的 C++17 编译并执行上述主机回归；这不代表已通过真实串口或实板验证。在 WSL 工程目录运行：
+主机测试使用支持 C++23 `<expected>` 的编译器。在 WSL 工程目录运行；这不代表真实串口或实板验证：
 
 ```text
-g++ -std=c++17 -Wall -Wextra -Werror -Itests/host_communication -IUserCode/HostCommunication -IModules/BasicComponents/protocol/UartRxSync -IModules/BasicComponents/memory/DMABuffer -IModules/BasicComponents/services/watchdog -IModules/BasicComponents/libs/utils/crc UserCode/HostCommunication/HostCommunication.cpp Modules/BasicComponents/services/watchdog/watchdog.cpp tests/host_communication/communication.cpp -o build/host-communication-test
+g++ -std=c++23 -Wall -Wextra -Werror -Itests/host_communication -IUserCode/HostCommunication -IModules/BasicComponents/protocol/UartRxSync -IModules/BasicComponents/memory/DMABuffer -IModules/BasicComponents/services/watchdog -IModules/BasicComponents/libs/utils/crc UserCode/HostCommunication/HostCommunication.cpp Modules/BasicComponents/services/watchdog/watchdog.cpp tests/host_communication/communication.cpp -o build/host-communication-test
 ./build/host-communication-test
 ```

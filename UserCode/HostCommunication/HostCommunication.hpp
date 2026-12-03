@@ -4,6 +4,7 @@
 #include "UartRxSync.hpp"
 
 #include <atomic>
+#include <expected>
 
 /**
  * @brief 固定帧上位机通信：有序命令、单待发应答及电压/扭矩反馈。
@@ -19,7 +20,20 @@ public:
     HostCommunication(const HostCommunication&) = delete;
     HostCommunication& operator=(const HostCommunication&) = delete;
 
-    bool Init();
+    enum class InitStep : uint8_t
+    {
+        None, AlreadyActive, CheckConfig, RegisterRx, RegisterTx, RegisterError, StartReceive,
+    };
+    struct InitError
+    {
+        InitStep step;
+        HAL_StatusTypeDef hal_status = HAL_OK; // Meaningful only for callback registration errors.
+        HAL_StatusTypeDef abort_status = HAL_OK;
+    };
+
+    [[nodiscard]] std::expected<void, InitError> Init();
+    // Boot rollback only, before the TX task is allowed to run.
+    [[nodiscard]] HAL_StatusTypeDef abortStartupReceive();
     bool takeCommand(host_protocol::Command& command);
     // 单生产者；已有待发应答或 value 非有限数时返回 false，不覆盖原应答。
     bool publishResponse(const host_protocol::Response& response);
@@ -35,7 +49,7 @@ private:
     bool CheckConfig() const;
     // Single TX task only: never recycle storage before DMA and the UART wire are complete.
     HAL_StatusTypeDef acquireTx();
-    bool RegisterCallbacks();
+    std::expected<void, InitError> RegisterCallbacks();
     static HostCommunication* FromHandle(UART_HandleTypeDef* huart);
     static void RxCompleteCallback(UART_HandleTypeDef* huart);
     static void TxCompleteCallback(UART_HandleTypeDef* huart);
@@ -50,7 +64,8 @@ private:
     static_assert(std::atomic<bool>::is_always_lock_free,
                   "DMA ownership requires lock-free boolean atomic operations");
     static constexpr uint32_t CommandCapacity = 8;
-    static HostCommunication* Instance_;
+    static_assert(std::atomic<HostCommunication*>::is_always_lock_free);
+    static std::atomic<HostCommunication*> Instance_;
 
     Receiver::Buffer RxBuffer_;
     host_protocol::Frame TxBuffer_{};

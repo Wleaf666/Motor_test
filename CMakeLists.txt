@@ -42,6 +42,7 @@ enable_language(C CXX ASM)
 
 # Create an executable object type
 add_executable(${CMAKE_PROJECT_NAME})
+target_compile_features(${CMAKE_PROJECT_NAME} PRIVATE cxx_std_23)
 
 # Add STM32CubeMX generated sources
 add_subdirectory(cmake/stm32cubemx)

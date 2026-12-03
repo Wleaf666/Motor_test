@@ -1,6 +1,5 @@
 #include "tasks.hpp"
 
-#include "cmsis_os2.h"
 #include "FreeRTOS.h"
 #include "task.h"
 #include "ADS1220/ADS1220.hpp"
@@ -20,7 +19,7 @@ static_assert(sizeof(ADS1220) + 2U * sizeof(PIDMotor) + sizeof(HostCommunication
                   2U * sizeof(osThreadAttr_t) + alignof(HostCommunication) - 1U +
                   12U * (alignof(std::max_align_t) - 1U) <= 4096U);
 
-bool Tasks::init()
+std::expected<void, Tasks::InitError> Tasks::init()
 {
     // Keep the descriptors in the boot arena too; Init retains its existing small stack.
     auto* sample_attributes = new osThreadAttr_t{};
@@ -30,6 +29,11 @@ bool Tasks::init()
     sample_attributes->cb_mem = new StaticTask_t;
     sample_attributes->cb_size = sizeof(StaticTask_t);
     const auto sample_task = osThreadNew(Task_get_torque, nullptr, sample_attributes);
+    if (sample_task == nullptr)
+    {
+        return std::unexpected(InitError{Task::Torque});
+    }
+
     auto* host_attributes = new osThreadAttr_t{};
     host_attributes->name = "host";
     host_attributes->stack_mem = new StackType_t[HostTaskStackBytes / sizeof(StackType_t)];
@@ -37,11 +41,9 @@ bool Tasks::init()
     host_attributes->cb_mem = new StaticTask_t;
     host_attributes->cb_size = sizeof(StaticTask_t);
     const auto host_task = osThreadNew(Task_host_communication, nullptr, host_attributes);
-    if (sample_task == nullptr || host_task == nullptr)
+    if (host_task == nullptr)
     {
-        if (sample_task != nullptr) osThreadTerminate(sample_task);
-        if (host_task != nullptr) osThreadTerminate(host_task);
-        return false;
+        return std::unexpected(InitError{Task::Host, osThreadTerminate(sample_task)});
     }
-    return true;
+    return {};
 }

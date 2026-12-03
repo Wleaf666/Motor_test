@@ -1,28 +1,43 @@
 #include "HostCommunication.hpp"
 
-HostCommunication* HostCommunication::Instance_ = nullptr;
+std::atomic<HostCommunication*> HostCommunication::Instance_{nullptr};
 
 HostCommunication::HostCommunication(UART_HandleTypeDef* huart, float max_voltage) :
     Receiver(huart, RxBuffer_), MaxVoltage_(max_voltage)
 {
 }
 
-bool HostCommunication::Init()
+std::expected<void, HostCommunication::InitError> HostCommunication::Init()
 {
-    if (Initialized_ || (Instance_ != nullptr && Instance_ != this) || !CheckConfig())
+    if (Initialized_ || Instance_.load(std::memory_order_acquire) != nullptr)
     {
-        return false;
+        return std::unexpected(InitError{InitStep::AlreadyActive});
+    }
+    if (!CheckConfig())
+    {
+        return std::unexpected(InitError{InitStep::CheckConfig});
+    }
+    if (auto registered = RegisterCallbacks(); !registered)
+    {
+        return registered;
     }
 
-    Instance_ = this;
-    if (!RegisterCallbacks() || !startReceive())
+    Instance_.store(this, std::memory_order_release);
+    if (!startReceive())
     {
-        HAL_UART_AbortReceive(huart());
-        Instance_ = nullptr;
-        return false;
+        // UartRxSync exposes a boolean, not the HAL status of its IT receive call.
+        return std::unexpected(InitError{InitStep::StartReceive, HAL_OK, abortStartupReceive()});
     }
     Initialized_ = true;
-    return true;
+    return {};
+}
+
+HAL_StatusTypeDef HostCommunication::abortStartupReceive()
+{
+    // Detach first: an interrupt must not restart receive during or after the abort.
+    Instance_.store(nullptr, std::memory_order_release);
+    Initialized_ = false;
+    return HAL_UART_AbortReceive(huart());
 }
 
 bool HostCommunication::takeCommand(host_protocol::Command& command)
@@ -200,17 +215,31 @@ bool HostCommunication::CheckConfig() const
            rx.PeriphInc == DMA_PINC_DISABLE && tx.PeriphInc == DMA_PINC_DISABLE;
 }
 
-bool HostCommunication::RegisterCallbacks()
+std::expected<void, HostCommunication::InitError> HostCommunication::RegisterCallbacks()
 {
     auto* uart = huart();
-    return HAL_UART_RegisterCallback(uart, HAL_UART_RX_COMPLETE_CB_ID, RxCompleteCallback) == HAL_OK &&
-           HAL_UART_RegisterCallback(uart, HAL_UART_TX_COMPLETE_CB_ID, TxCompleteCallback) == HAL_OK &&
-           HAL_UART_RegisterCallback(uart, HAL_UART_ERROR_CB_ID, UartErrorCallback) == HAL_OK;
+    if (const auto status = HAL_UART_RegisterCallback(uart, HAL_UART_RX_COMPLETE_CB_ID, RxCompleteCallback);
+        status != HAL_OK)
+    {
+        return std::unexpected(InitError{InitStep::RegisterRx, status});
+    }
+    if (const auto status = HAL_UART_RegisterCallback(uart, HAL_UART_TX_COMPLETE_CB_ID, TxCompleteCallback);
+        status != HAL_OK)
+    {
+        return std::unexpected(InitError{InitStep::RegisterTx, status});
+    }
+    if (const auto status = HAL_UART_RegisterCallback(uart, HAL_UART_ERROR_CB_ID, UartErrorCallback);
+        status != HAL_OK)
+    {
+        return std::unexpected(InitError{InitStep::RegisterError, status});
+    }
+    return {};
 }
 
 HostCommunication* HostCommunication::FromHandle(UART_HandleTypeDef* uart)
 {
-    return Instance_ != nullptr && Instance_->huart() == uart ? Instance_ : nullptr;
+    auto* host = Instance_.load(std::memory_order_acquire);
+    return host != nullptr && host->huart() == uart ? host : nullptr;
 }
 
 void HostCommunication::RxCompleteCallback(UART_HandleTypeDef* uart)

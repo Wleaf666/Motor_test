@@ -62,11 +62,13 @@ ADS1220 当前使用 AIN0-AIN1 差分输入、128 倍增益、正常模式 20 SP
 
 启动由 FreeRTOS 的 `Init` 任务组织：
 
-1. 在初始化路径 `new` 创建长期存活的类对象，读取已保存参数；没有有效记录时使用明确默认值。
+1. 在初始化路径 `new` 创建长期存活的类对象，读取已保存参数；没有有效记录时使用默认值，参数区布局非法则终止启动。
 2. 初始化 ADS1220，执行内部短接偏移校准；启动板载 ADC 校准及循环 DMA。
-3. 无负载稳定后，以约 60 ms 间隔平均 32 次有效传感器读数，保存业务零点。源码当前稳定等待为 1 秒，不能以旧注释中的 3 秒推断实际时序。
+3. 无负载等待 1 秒后，以约 60 ms 间隔平均 32 次有效传感器读数，保存业务零点。
 4. 初始化主机串口接收，创建两个 PID 与卡尔曼对象，启动 TIM2/TIM3 中断；此时 PWM 仍保持停止。
 5. 启动原有采样、发送任务后退出初始化任务。两项业务任务使用已启用的静态任务分配接口，栈和控制块从现有 4 KB 启动区分配；采样栈 1024 B、发送栈 512 B，避免继续挤占 3 KB RTOS 堆。不增加任务或修改 CubeMX 生成配置。
+
+启动步骤用 `std::expected` 报告失败。调试器可查看 `Startup::boot_diagnostics.failure` 的步骤和原始状态码（UART 另有子步骤），以及 `cleanup` 中独立记录的回滚错误。启动失败时不放行控制和发送任务，并尝试回收已启动的任务、定时器、UART RX、ADC DMA 和 ADS1220；清理失败不覆盖首个故障。PWM 在启动成功并收到合法命令前不会使能。
 
 内部短接校准消除 ADC 自身偏移；无载归零消除当前传感器链路的零点。**若在启动阶段施加载荷，这部分载荷也会被当作零点扣除。**
 
@@ -186,7 +188,7 @@ g++ -std=c++17 -Wall -Wextra -Werror -Itests/parameters -IUserCode/parameters -I
 以下运行真实应用代码，只有 HAL 和调度是模拟。两次独立进程用于验证上电读取已保存参数，而不是只检查同一对象的缓存；测试生成的 Flash 镜像在恢复校验后删除。
 
 ```text
-g++ -std=c++17 -Wall -Wextra -Werror -fno-pie -no-pie -Wl,--defsym=__torque_parameters_start=0x0801F000,--defsym=__torque_parameters_size=4096 -Itests/torque_application -IUserCode -IUserCode/HostCommunication -IModules/BasicComponents/protocol/UartRxSync -IModules/BasicComponents/memory/DMABuffer -IModules/BasicComponents/services/watchdog -IModules/BasicComponents/libs/utils/crc -IModules/BasicComponents/libs/control/pid_motor -IModules/BasicComponents/libs/math/EKF -IModules/BasicComponents/libs/math/LinearAlgebra -IModules/BasicComponents/memory/StaticArena tests/torque_application/application.cpp UserCode/control.cpp UserCode/tasks.cpp UserCode/ADS1220/ADS1220.cpp UserCode/HostCommunication/HostCommunication.cpp UserCode/parameters/ParameterStorage.cpp UserCode/arena.cpp Modules/BasicComponents/libs/control/pid_motor/pid_motor.cpp Modules/BasicComponents/services/watchdog/watchdog.cpp -o build/torque-application-test
+g++ -std=c++23 -Wall -Wextra -Werror -fno-pie -no-pie -Wl,--defsym=__torque_parameters_start=0x0801F000,--defsym=__torque_parameters_size=4096 -Itests/torque_application -IUserCode -IUserCode/HostCommunication -IModules/BasicComponents/protocol/UartRxSync -IModules/BasicComponents/memory/DMABuffer -IModules/BasicComponents/services/watchdog -IModules/BasicComponents/libs/utils/crc -IModules/BasicComponents/libs/control/pid_motor -IModules/BasicComponents/libs/math/EKF -IModules/BasicComponents/libs/math/LinearAlgebra -IModules/BasicComponents/memory/StaticArena tests/torque_application/application.cpp UserCode/control.cpp UserCode/tasks.cpp UserCode/ADS1220/ADS1220.cpp UserCode/HostCommunication/HostCommunication.cpp UserCode/parameters/ParameterStorage.cpp UserCode/arena.cpp Modules/BasicComponents/libs/control/pid_motor/pid_motor.cpp Modules/BasicComponents/services/watchdog/watchdog.cpp -o build/torque-application-test
 ./build/torque-application-test --exercise build/torque-application.flash
 ./build/torque-application-test --restore build/torque-application.flash
 ```
