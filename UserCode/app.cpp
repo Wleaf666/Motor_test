@@ -5,7 +5,7 @@
 #include "spi.h"
 #include "usart.h"
 #include <atomic>
-#include <expected>
+#include <result/result.hpp>
 
 #include "pid_motor.hpp"
 
@@ -80,6 +80,9 @@ struct BootFailure
     HostCommunication::InitStep uart_step = HostCommunication::InitStep::None;
 };
 
+template <class T = void>
+using result = ::result::Result<BootFailure, T>;
+
 struct BootCleanup
 {
     osStatus_t        terminate_torque = osOK;
@@ -113,7 +116,7 @@ struct BootProgress
     bool tim3_started      = false;
 };
 
-[[nodiscard]] static std::expected<void, BootFailure> ADC_init(BootProgress& progress)
+[[nodiscard]] static result<> ADC_init(BootProgress& progress)
 {
     if (const auto status = HAL_ADCEx_Calibration_Start(&hadc2, ADC_SINGLE_ENDED); status != HAL_OK)
     {
@@ -129,14 +132,18 @@ struct BootProgress
     return {};
 }
 
-[[nodiscard]] static bool PID_init()
+[[nodiscard]] static result<> PID_init()
 {
     V_pid      = new PIDMotor(V_cfg);
     torque_pid = new PIDMotor(
             { torque_parameters.kp, torque_parameters.ki, torque_parameters.kd, MAX_VOUT });
     torque_filter = new Torque::FeedbackFilter;
-    return torque_filter->configure(torque_parameters.process_noise,
-                                    torque_parameters.measurement_noise);
+    if (!torque_filter->configure(torque_parameters.process_noise,
+                                  torque_parameters.measurement_noise))
+    {
+        return std::unexpected(BootFailure{ BootStep::ConfigureFilter });
+    }
+    return {};
 }
 } // namespace Startup
 
@@ -203,7 +210,7 @@ void TIM3_Torque_pid_PeriodElapsedCallback(TIM_HandleTypeDef* htim)
 
 namespace Startup
 {
-[[nodiscard]] static std::expected<void, BootFailure> TIM_init(BootProgress& progress)
+[[nodiscard]] static result<> TIM_init(BootProgress& progress)
 {
     if (const auto status = HAL_TIM_RegisterCallback(&htim2,
                                                      HAL_TIM_PERIOD_ELAPSED_CB_ID,
@@ -234,7 +241,7 @@ namespace Startup
     return {};
 }
 
-[[nodiscard]] static std::expected<void, BootFailure> ADS1220_init(BootProgress& progress)
+[[nodiscard]] static result<> ADS1220_init(BootProgress& progress)
 {
     static constexpr ADS1220::Config cfg{
         .data_rate = ADS1220::DataRate::Normal20,
@@ -258,7 +265,7 @@ float TorqueV_feedback_bias = 0;
 
 namespace Startup
 {
-[[nodiscard]] static std::expected<float, BootFailure> getBias()
+[[nodiscard]] static result<float> getBias()
 {
     const uint32_t     tick_frequency  = osKernelGetTickFreq();
     const uint32_t     sample_interval = (tick_frequency * 60U + 999U) / 1000U;
@@ -338,7 +345,7 @@ void Task_host_communication(void* argument)
 
 namespace Startup
 {
-[[nodiscard]] static std::expected<void, BootFailure> loadParameters(BootProgress&)
+[[nodiscard]] static result<> loadParameters(BootProgress&)
 {
     Host_             = new HostCommunication(&huart3, MAX_VOUT);
     parameter_storage = new Torque::ParameterStorage(
@@ -355,7 +362,7 @@ namespace Startup
     return {};
 }
 
-[[nodiscard]] static std::expected<void, BootFailure> measureBias(BootProgress&)
+[[nodiscard]] static result<> measureBias(BootProgress&)
 {
     // Complete unloaded zeroing before starting UART receive and control timers.
     const auto bias = getBias();
@@ -367,7 +374,7 @@ namespace Startup
     return {};
 }
 
-[[nodiscard]] static std::expected<void, BootFailure> startHost(BootProgress& progress)
+[[nodiscard]] static result<> startHost(BootProgress& progress)
 {
     if (const auto host = Host_->Init(); !host)
     {
@@ -380,16 +387,16 @@ namespace Startup
     return {};
 }
 
-[[nodiscard]] static std::expected<void, BootFailure> startControl(BootProgress& progress)
+[[nodiscard]] static result<> startControl(BootProgress& progress)
 {
-    if (!PID_init())
+    if (auto pid = PID_init(); !pid)
     {
-        return std::unexpected(BootFailure{ BootStep::ConfigureFilter });
+        return pid;
     }
     return TIM_init(progress);
 }
 
-[[nodiscard]] static std::expected<void, BootFailure> startTasks(BootProgress&)
+[[nodiscard]] static result<> startTasks(BootProgress&)
 {
     if (const auto tasks = Tasks::init(); !tasks)
     {
@@ -401,7 +408,7 @@ namespace Startup
     return {};
 }
 
-[[nodiscard]] static std::expected<void, BootFailure> startApplication(BootProgress& progress)
+[[nodiscard]] static result<> startApplication(BootProgress& progress)
 {
     __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_1, 0U);
     // Keep only one step result live on the 512-byte Init task stack, even in Debug.

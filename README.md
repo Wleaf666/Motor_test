@@ -26,6 +26,7 @@
 | `UserCode/parameters/` | 扭矩 PID、卡尔曼 Q/R 与目标上限的双页 Flash 存储接口 |
 | `UserCode/torque/` | 复用 Math::EKF 的扭矩幅值滤波适配 |
 | `UserCode/arena.cpp` | 全局 C++ `new` 使用的 4 KB 静态线性分配区；支持 DMA 类对象的 C++17 对齐分配，单块内存不回收 |
+| `libs/result/` | 可独立复用的 C++23 `std::expected` 薄封装 |
 | `Modules/BasicComponents/` | Git 子模块，由 cpkg 管理组件依赖 |
 | `Drivers/`、`Middlewares/` | STM32 HAL、CMSIS、FreeRTOS |
 | `tests/` | 使用模拟 HAL 的主机端行为回归测试 |
@@ -36,6 +37,25 @@
 - [ADS1220 接入和最小案例](UserCode/ADS1220/README.md)
 - [串口协议及通信约束](UserCode/HostCommunication/README.md)
 - [上位机接口与控制交接文档](UserCode/HostCommunication/HANDOFF.md)
+
+## 复用 Result 和格式配置
+
+将 `libs/result/` 复制到其他 CMake 项目，用 `add_subdirectory()` 引入并链接 `result::result`。只使用头文件时，把 `libs/result/include/` 加入头文件搜索路径，并启用支持 `<expected>` 的 C++23 工具链。库不依赖 STM32 或 HAL。
+
+```cpp
+#include <result/result.hpp>
+
+namespace app {
+    enum class Error { invalid };
+
+    template <class T = void>
+    using result = ::result::Result<Error, T>;
+}
+```
+
+`app::result<>` 用于只有成功或错误状态的操作，`app::result<T>` 用于返回值的操作。两者都是 `std::expected` 本身，继续使用 `std::unexpected`、`and_then` 等标准接口。
+
+根目录 `.clang-format` 可直接复制到其他 C/C++ 工程：4 空格缩进、100 列、同行大括号，不对齐相邻声明、赋值或宏。它借鉴 rustfmt 的布局，不用于格式化 Rust 源码。
 
 ## 当前硬件配置
 
@@ -188,7 +208,7 @@ g++ -std=c++17 -Wall -Wextra -Werror -Itests/parameters -IUserCode/parameters -I
 以下运行真实应用代码，只有 HAL 和调度是模拟。两次独立进程用于验证上电读取已保存参数，而不是只检查同一对象的缓存；测试生成的 Flash 镜像在恢复校验后删除。
 
 ```text
-g++ -std=c++23 -Wall -Wextra -Werror -fno-pie -no-pie -Wl,--defsym=__torque_parameters_start=0x0801F000,--defsym=__torque_parameters_size=4096 -Itests/torque_application -IUserCode -IUserCode/HostCommunication -IModules/BasicComponents/protocol/UartRxSync -IModules/BasicComponents/memory/DMABuffer -IModules/BasicComponents/services/watchdog -IModules/BasicComponents/libs/utils/crc -IModules/BasicComponents/libs/control/pid_motor -IModules/BasicComponents/libs/math/EKF -IModules/BasicComponents/libs/math/LinearAlgebra -IModules/BasicComponents/memory/StaticArena tests/torque_application/application.cpp UserCode/control.cpp UserCode/tasks.cpp UserCode/ADS1220/ADS1220.cpp UserCode/HostCommunication/HostCommunication.cpp UserCode/parameters/ParameterStorage.cpp UserCode/arena.cpp Modules/BasicComponents/libs/control/pid_motor/pid_motor.cpp Modules/BasicComponents/services/watchdog/watchdog.cpp -o build/torque-application-test
+g++ -std=c++23 -Wall -Wextra -Werror -fno-pie -no-pie -Wl,--defsym=__torque_parameters_start=0x0801F000,--defsym=__torque_parameters_size=4096 -Itests/torque_application -IUserCode -IUserCode/HostCommunication -Ilibs/result/include -IModules/BasicComponents/protocol/UartRxSync -IModules/BasicComponents/memory/DMABuffer -IModules/BasicComponents/services/watchdog -IModules/BasicComponents/libs/utils/crc -IModules/BasicComponents/libs/control/pid_motor -IModules/BasicComponents/libs/math/EKF -IModules/BasicComponents/libs/math/LinearAlgebra -IModules/BasicComponents/memory/StaticArena tests/torque_application/application.cpp UserCode/control.cpp UserCode/tasks.cpp UserCode/ADS1220/ADS1220.cpp UserCode/HostCommunication/HostCommunication.cpp UserCode/parameters/ParameterStorage.cpp UserCode/arena.cpp Modules/BasicComponents/libs/control/pid_motor/pid_motor.cpp Modules/BasicComponents/services/watchdog/watchdog.cpp -o build/torque-application-test
 ./build/torque-application-test --exercise build/torque-application.flash
 ./build/torque-application-test --restore build/torque-application.flash
 ```
