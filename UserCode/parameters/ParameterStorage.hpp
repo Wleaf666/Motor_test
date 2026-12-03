@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <optional>
 
 namespace Torque
 {
@@ -55,9 +56,16 @@ public:
     [[nodiscard]] std::expected<void, SaveError> save(const Parameters& parameters, bool output_stopped);
 
 private:
+    struct LocatedRecord
+    {
+        unsigned slot;
+        uint32_t generation;
+        Parameters parameters;
+    };
+
     bool checkLayout() const;
-    bool readSlot(unsigned slot, Parameters& parameters, uint32_t& generation) const;
-    int findLatest(Parameters& parameters, uint32_t& generation) const;
+    std::optional<LocatedRecord> readSlot(unsigned slot) const;
+    std::optional<LocatedRecord> findLatest() const;
 
     std::uintptr_t region_start_;
     std::size_t region_size_;

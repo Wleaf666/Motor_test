@@ -1,5 +1,7 @@
 #include "HostCommunication.hpp"
 
+#include <cstring>
+
 std::atomic<HostCommunication*> HostCommunication::Instance_{nullptr};
 
 HostCommunication::HostCommunication(UART_HandleTypeDef* huart, float max_voltage) :
@@ -40,20 +42,21 @@ HAL_StatusTypeDef HostCommunication::abortStartupReceive()
     return HAL_UART_AbortReceive(huart());
 }
 
-bool HostCommunication::takeCommand(host_protocol::Command& command)
+std::optional<host_protocol::Command> HostCommunication::takeCommand()
 {
     if (hasPendingResponse())
     {
-        return false;
+        return std::nullopt;
     }
     const uint32_t read = command_read_.load(std::memory_order_relaxed);
     if (read == command_write_.load(std::memory_order_acquire))
     {
-        return false;
+        return std::nullopt;
     }
-    command = commands_[read % CommandCapacity];
+    // Copy before releasing the slot to the interrupt producer.
+    std::optional<host_protocol::Command> command{commands_[read % CommandCapacity]};
     command_read_.store(read + 1U, std::memory_order_release);
-    return true;
+    return command;
 }
 
 std::expected<void, HostCommunication::PublishError>
@@ -167,10 +170,9 @@ bool HostCommunication::decode(const uint8_t* data)
     // DMA 已开始接下一帧，先复制到固定大小栈快照，禁止保存 DMA 数据指针。
     host_protocol::Frame frame;
     std::memcpy(frame.data(), data, frame.size());
-    host_protocol::Command command;
-    if (!host_protocol::decodeCommand(frame, command) ||
-        (command.type == host_protocol::CommandType::SetVoltage &&
-         (!std::isfinite(command.value) || command.value < 0.0f || command.value > MaxVoltage_)))
+    const auto command = host_protocol::decodeCommand(frame);
+    if (!command || (command->type == host_protocol::CommandType::SetVoltage &&
+        (!std::isfinite(command->value) || command->value < 0.0f || command->value > MaxVoltage_)))
     {
         return false;
     }
@@ -179,7 +181,7 @@ bool HostCommunication::decode(const uint8_t* data)
     {
         return false; // Preserve all eight older commands; drop the incoming frame.
     }
-    commands_[write % CommandCapacity] = command;
+    commands_[write % CommandCapacity] = *command;
     command_write_.store(write + 1U, std::memory_order_release);
     return true;
 }

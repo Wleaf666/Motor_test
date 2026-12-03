@@ -3,10 +3,11 @@
 #include "crc.hpp"
 
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
-#include <cstring>
 #include <limits>
+#include <optional>
 
 namespace host_protocol
 {
@@ -90,17 +91,12 @@ inline uint32_t readUint32(const uint8_t* data)
 
 inline void WriteFloat(uint8_t* data, float value)
 {
-    uint32_t bits;
-    std::memcpy(&bits, &value, sizeof(bits));
-    writeUint32(data, bits);
+    writeUint32(data, std::bit_cast<uint32_t>(value));
 }
 
 inline float ReadFloat(const uint8_t* data)
 {
-    const uint32_t bits = readUint32(data);
-    float value;
-    std::memcpy(&value, &bits, sizeof(value));
-    return value;
+    return std::bit_cast<float>(readUint32(data));
 }
 
 inline void FinishFrame(Frame& frame)
@@ -110,14 +106,14 @@ inline void FinishFrame(Frame& frame)
     frame[13] = static_cast<uint8_t>(crc >> 8U);
 }
 
-inline bool decodeCommand(const Frame& frame, Command& command)
+[[nodiscard]] inline std::optional<Command> decodeCommand(const Frame& frame)
 {
     const uint16_t received_crc = static_cast<uint16_t>(frame[12]) |
                                   (static_cast<uint16_t>(frame[13]) << 8U);
     if (frame[0] != Header || frame[1] != Version ||
         FrameCrc::calc(frame.data(), FrameSize - 2) != received_crc)
     {
-        return false;
+        return std::nullopt;
     }
 
     Command decoded{static_cast<CommandType>(frame[2]), frame[3], 0, 0.0f};
@@ -129,14 +125,14 @@ inline bool decodeCommand(const Frame& frame, Command& command)
     case CommandType::SetTorque:
         if (second != 0U)
         {
-            return false;
+            return std::nullopt;
         }
         decoded.value = ReadFloat(frame.data() + 4);
         break;
     case CommandType::SetTorqueEnabled:
         if (second != 0U)
         {
-            return false;
+            return std::nullopt;
         }
         decoded.argument = first;
         break;
@@ -146,7 +142,7 @@ inline bool decodeCommand(const Frame& frame, Command& command)
             first > static_cast<uint32_t>(ParameterId::TorqueLimit) ||
             (decoded.type == CommandType::GetParameter && second != 0U))
         {
-            return false;
+            return std::nullopt;
         }
         decoded.argument = first;
         if (decoded.type == CommandType::SetParameter)
@@ -158,15 +154,14 @@ inline bool decodeCommand(const Frame& frame, Command& command)
     case CommandType::GetState:
         if (first != 0U || second != 0U)
         {
-            return false;
+            return std::nullopt;
         }
         break;
     default:
-        return false;
+        return std::nullopt;
     }
     // Numeric limits and enable argument validity belong to the application.
-    command = decoded;
-    return true;
+    return decoded;
 }
 
 inline bool encodeResponse(const Response& response, Frame& frame)

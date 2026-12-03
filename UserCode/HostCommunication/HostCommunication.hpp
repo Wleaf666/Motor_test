@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <expected>
+#include <optional>
 
 /**
  * @brief 固定帧上位机通信：有序命令、单待发应答及电压/扭矩反馈。
@@ -34,7 +35,8 @@ public:
     [[nodiscard]] std::expected<void, InitError> Init();
     // Boot rollback only, before the TX task is allowed to run.
     [[nodiscard]] HAL_StatusTypeDef abortStartupReceive();
-    bool takeCommand(host_protocol::Command& command);
+    // Empty when there is no command, or the pending response blocks consumption.
+    [[nodiscard]] std::optional<host_protocol::Command> takeCommand();
     enum class PublishError : uint8_t { ResponsePending, InvalidValue };
     // A pending response is never overwritten, including when the new value is invalid.
     [[nodiscard]] std::expected<void, PublishError> publishResponse(const host_protocol::Response& response);

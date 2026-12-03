@@ -185,6 +185,8 @@ cmake --build --preset Debug
 
 `Torque::ParameterStorage` 保存六个参数：`Kp/Ki/Kd/Q/R/torque_limit`，不保存运行目标和使能状态。布局版本为 2，旧截止频率布局不兼容。调用方传入上述链接区域；存储实现还会核对区域确为芯片 Flash 的末尾两页。两页交替写入，CRC-16/CCITT-FALSE 校验记录，最后写提交标记，读回比对后返回结果。加载选择最新有效记录，损坏或未完成的新记录不会覆盖上一份有效参数；没有有效记录时返回 `NotFound`，由应用选择明确的默认参数。
 
+串口帧和 Flash 记录中的浮点字段仍按 IEEE 754 binary32 小端编码。`std::bit_cast` 只用于读取和写入位模式，不改变 CRC 覆盖范围、记录偏移或提交顺序。
+
 保存是同步操作，必须由单个任务独占 Flash。调用方必须先实际停止输出，并禁止其他路径在保存期间重新启动，才能传入 `output_stopped=true`；零目标本身不是输出已停止的证明。传入 false 时不会擦写。保存用 `std::expected` 返回结果；`SaveError.status` 保留主要错误，`relock_failed` 单独指示重新加锁失败，两者同时失败也不会丢失。调试器可从 `control_diagnostics.storage` 查看，线上状态码仍只报告主要错误。存储层要求所有参数有限，PID 增益和 Q 非负，R 和目标上限大于零；这些数值检查不构成机械安全边界。
 
 这些恢复保证针对可读的有效 Flash 记录，不代表电源异常期间的硬件可靠性认证。主机测试未模拟 Flash ECC/NMI、低电压写入或真实器件寿命；全片擦除、读保护变更或烧录器擦除参数页仍会丢失参数。应用只在收到显式保存命令且 PWM 已停止时写入，重启恢复参数但保留零目标和关闭状态。
@@ -198,7 +200,7 @@ g++ -std=c++23 -Wall -Wextra -Werror -Itests/parameters -IUserCode/parameters -I
 
 ## 验证范围
 
-- `tests/ads1220`：校准、配置失败恢复、新旧数据区分、单次/连续转换、监测换算和数值边界。
+- `tests/ads1220`：校准、配置失败恢复、新旧数据区分、单次/连续转换、监测换算和数值边界。独立构建驱动至少需要支持 `std::span` 的 C++20 工具链。
 - `tests/host_communication`：黄金帧、CRC 损坏、目标范围、IT/DMA 接收、错位同步和发送缓冲生命周期。主机编译运行命令见通信模块 README。
 - `tests/parameters`：重启后恢复、逐位记录损坏回退、运行中拒绝保存、非法参数与分区、每个写入步骤中断、HAL 错误及保存代数回绕。
 - `tests/torque`：真实 EKF 的幅值/滤波行为，以及启动分配器的普通和过对齐对象分配。

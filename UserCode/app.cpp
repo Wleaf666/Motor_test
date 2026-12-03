@@ -37,10 +37,9 @@ void AppRuntime::voltageTick() {
 }
 
 void AppRuntime::sampleOnce() {
-    host_protocol::Command command;
-    if (host_.takeCommand(command)) {
+    if (const auto command = host_.takeCommand()) {
         // The one response slot stays reserved until DMA accepts the reply.
-        const auto response = Control::handleCommand(command, filter_, storage_);
+        const auto response = Control::handleCommand(*command, filter_, storage_);
         if (const auto published = host_.publishResponse(response); !published) {
             last_publish_error_ = published.error();
         }

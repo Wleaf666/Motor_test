@@ -4,6 +4,7 @@
 #include "crc.hpp"
 
 #include <array>
+#include <bit>
 #include <cstring>
 #include <limits>
 
@@ -43,17 +44,12 @@ uint32_t readUint32(const uint8_t* data)
 
 void writeFloat(uint8_t* data, float value)
 {
-    uint32_t bits;
-    std::memcpy(&bits, &value, sizeof(bits));
-    writeUint32(data, bits);
+    writeUint32(data, std::bit_cast<uint32_t>(value));
 }
 
 float readFloat(const uint8_t* data)
 {
-    const uint32_t bits = readUint32(data);
-    float value;
-    std::memcpy(&value, &bits, sizeof(value));
-    return value;
+    return std::bit_cast<float>(readUint32(data));
 }
 
 uint32_t checksum(const Record& record)
@@ -88,7 +84,7 @@ bool ParameterStorage::checkLayout() const
            region_start_ == flash_end - region_size_;
 }
 
-bool ParameterStorage::readSlot(unsigned slot, Parameters& parameters, uint32_t& generation) const
+std::optional<ParameterStorage::LocatedRecord> ParameterStorage::readSlot(unsigned slot) const
 {
     Record record;
     std::memcpy(record.data(), reinterpret_cast<const void*>(region_start_ + slot * FLASH_PAGE_SIZE),
@@ -98,38 +94,28 @@ bool ParameterStorage::readSlot(unsigned slot, Parameters& parameters, uint32_t&
         readUint32(record.data() + PayloadEnd + 4U) != Commit ||
         readUint32(record.data() + PayloadEnd) != checksum(record))
     {
-        return false;
+        return std::nullopt;
     }
     const Parameters candidate{readFloat(record.data() + 16), readFloat(record.data() + 20),
                                readFloat(record.data() + 24), readFloat(record.data() + 28),
                                readFloat(record.data() + 32), readFloat(record.data() + 36)};
     if (!isValid(candidate))
     {
-        return false;
+        return std::nullopt;
     }
-    parameters = candidate;
-    generation = readUint32(record.data() + 8);
-    return true;
+    return std::optional<LocatedRecord>{std::in_place, slot, readUint32(record.data() + 8), candidate};
 }
 
-int ParameterStorage::findLatest(Parameters& parameters, uint32_t& generation) const
+std::optional<ParameterStorage::LocatedRecord> ParameterStorage::findLatest() const
 {
-    int latest = -1;
-    for (unsigned slot = 0; slot < 2; ++slot)
+    auto latest = readSlot(0U);
+    if (const auto second = readSlot(1U))
     {
-        Parameters candidate;
-        uint32_t candidate_generation;
-        if (!readSlot(slot, candidate, candidate_generation))
-        {
-            continue;
-        }
         // Only adjacent successful saves coexist; unsigned comparison handles wraparound.
-        const uint32_t distance = candidate_generation - generation;
-        if (latest < 0 || (distance != 0U && distance < 0x80000000U))
+        const uint32_t distance = latest ? second->generation - latest->generation : 0U;
+        if (!latest || (distance != 0U && distance < 0x80000000U))
         {
-            latest = static_cast<int>(slot);
-            parameters = candidate;
-            generation = candidate_generation;
+            latest = second;
         }
     }
     return latest;
@@ -141,8 +127,12 @@ ParameterStorage::Status ParameterStorage::load(Parameters& parameters) const
     {
         return Status::InvalidLayout;
     }
-    uint32_t generation = 0;
-    return findLatest(parameters, generation) < 0 ? Status::NotFound : Status::Ok;
+    if (const auto latest = findLatest())
+    {
+        parameters = latest->parameters;
+        return Status::Ok;
+    }
+    return Status::NotFound;
 }
 
 std::expected<void, ParameterStorage::SaveError> ParameterStorage::save(const Parameters& parameters,
@@ -161,12 +151,11 @@ std::expected<void, ParameterStorage::SaveError> ParameterStorage::save(const Pa
         return std::unexpected(SaveError{Status::InvalidParameters, false});
     }
 
-    Parameters previous;
-    uint32_t generation = 0;
-    const int latest = findLatest(previous, generation);
-    const unsigned destination = latest < 0 ? 0U : static_cast<unsigned>(latest) ^ 1U;
+    const auto latest = findLatest();
+    const unsigned destination = latest ? latest->slot ^ 1U : 0U;
+    const uint32_t generation = latest ? latest->generation + 1U : 1U;
     const std::uintptr_t address = region_start_ + destination * FLASH_PAGE_SIZE;
-    const Record record = encode(parameters, generation + 1U);
+    const Record record = encode(parameters, generation);
 
     if (HAL_FLASH_Unlock() != HAL_OK)
     {

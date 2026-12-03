@@ -10,6 +10,9 @@
 
 #include "main.h"
 
+#include <cstddef>
+#include <span>
+
 /**
  * @brief ADS1220 24 位 ADC 面向对象驱动。
  *
@@ -305,6 +308,9 @@ public:
 private:
     // 以下内容是寄存器和 SPI 实现细节，不向业务层开放。
 
+    static constexpr std::size_t RegisterCount_ = 4;
+    static constexpr std::size_t ConversionByteCount_ = 3;
+
     /** @brief ADS1220 SPI 命令字节，仅供驱动内部使用。 */
     enum class Cmd : uint8_t
     {
@@ -319,17 +325,11 @@ private:
     /** @brief 发送无附加数据的单字节命令。 */
     Status SendCommand(Cmd cmd);
 
-    /** @brief 发送数据。 */
-    Status SendData(uint8_t* pData, uint8_t size);
-
-    /** @brief 接收数据。 */
-    Status ReadData(uint8_t* pData, uint8_t size);
-
     /** @brief 从配置寄存器 0 开始连续写入全部 4 个配置寄存器。 */
-    Status WriteRegisters(const uint8_t registers[4]);
+    Status WriteRegisters(std::span<const uint8_t, RegisterCount_> registers);
 
     /** @brief 从配置寄存器 0 开始连续读取全部 4 个配置寄存器。 */
-    Status ReadRegisters(uint8_t registers[4]);
+    Status ReadRegisters(std::span<uint8_t, RegisterCount_> registers);
 
     /** @brief 编码、写入并读回校验当前 Config_，成功后发送 START。 */
     Status ApplyConfig();
@@ -341,10 +341,10 @@ private:
     Status FromHalStatus(HAL_StatusTypeDef status) const;
 
     /** @brief 将高层 Config_ 编码为配置寄存器 0～3。 */
-    void BuildRegisters(uint8_t registers[4]) const;
+    void BuildRegisters(std::span<uint8_t, RegisterCount_> registers) const;
 
     /** @brief 解码 24 位补码 ADC 数据或左对齐的 14 位温度数据。 */
-    void DecodeValue(const uint8_t data[3]);
+    void DecodeValue(std::span<const uint8_t, ConversionByteCount_> data);
 
     /** @brief 将 Gain 枚举转换为实际倍率 1、2、4……128。 */
     uint16_t GetGainValue() const;

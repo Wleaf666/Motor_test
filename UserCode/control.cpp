@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <optional>
 #include <result/result.hpp>
 
 namespace {
@@ -110,7 +111,7 @@ bool reportPwmResult(const PwmResult& outcome, host_protocol::Response& response
 
 using ParameterMember = float Torque::Parameters::*;
 
-ParameterMember parameterMember(uint32_t id) {
+[[nodiscard]] std::optional<ParameterMember> parameterMember(uint32_t id) {
     using Id = host_protocol::ParameterId;
     switch (static_cast<Id>(id)) {
     case Id::Kp: return &Torque::Parameters::kp;
@@ -119,7 +120,7 @@ ParameterMember parameterMember(uint32_t id) {
     case Id::ProcessNoise: return &Torque::Parameters::process_noise;
     case Id::MeasurementNoise: return &Torque::Parameters::measurement_noise;
     case Id::TorqueLimit: return &Torque::Parameters::torque_limit;
-    default: return nullptr;
+    default: return std::nullopt;
     }
 }
 
@@ -259,13 +260,13 @@ host_protocol::Response handleCommand(const host_protocol::Command& command,
     case Type::SetParameter:
     case Type::GetParameter: {
         const auto member = parameterMember(command.argument);
-        if (member == nullptr) {
+        if (!member) {
             response.result = Result::InvalidValue;
         } else if (command.type == Type::GetParameter) {
-            response.value = torque_parameters.*member;
+            response.value = torque_parameters.*(*member);
         } else {
             auto parameters = torque_parameters;
-            parameters.*member = command.value;
+            parameters.*(*member) = command.value;
             if (!Torque::isValid(parameters) || !applyParameters(parameters, filter)) {
                 response.result = Result::InvalidValue;
             } else {
