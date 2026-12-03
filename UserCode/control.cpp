@@ -1,228 +1,255 @@
 #include "control.hpp"
 
-#include "HostCommunication/HostCommunication.hpp"
+#include "isr_lock.h"
 #include "parameters/ParameterStorage.hpp"
 #include "torque/FeedbackFilter.hpp"
 #include "pid_motor.hpp"
 #include "tim.h"
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 
-bool Control::stopOutput()
-{
-    const uint32_t primask = __get_PRIMASK();
-    __disable_irq();
-    torque_enabled = false;
-    torque_pid->reset();
-    V_target.store(0.0f, std::memory_order_relaxed);
-    output_running.store(false, std::memory_order_release);
-    __set_PRIMASK(primask);
+namespace {
+constexpr float PwmCountMax = 3599 * 0.9;
+constexpr float TorquePerVolt = 0.5f; // Temporary calibration: N.m per volt.
+constexpr float TorqueVoltageMargin = 1.5f; // Extra PID correction headroom in volts.
+
+PIDMotor voltage_pid;
+PIDMotor torque_pid;
+Torque::Parameters torque_parameters{};
+
+// Shared between tasks and timer ISRs; the task masks interrupts for the torque state.
+static_assert(std::atomic<float>::is_always_lock_free);
+std::atomic<float> voltage_target{0.0f};
+std::atomic<float> voltage_feedback{0.0f};
+std::atomic<float> torque_feedback{0.0f};
+std::atomic<bool> output_running{false};
+float torque_target = 0.0f;
+bool torque_enabled = false;
+bool torque_feedback_valid = false;
+
+// Task-owned: software disabling the loops does not establish that PWM is stopped.
+bool output_stopped = true;
+
+PIDMotor::Config torqueConfig(const Torque::Parameters& parameters) {
+    return {parameters.kp, parameters.ki, parameters.kd, Control::MaxVoltage};
+}
+
+bool stopOutput() {
+    {
+        const ISRGuard guard;
+        torque_enabled = false;
+        torque_pid.reset();
+        voltage_target.store(0.0f, std::memory_order_relaxed);
+        output_running.store(false, std::memory_order_release);
+    }
     const bool stopped = output_stopped || HAL_TIM_PWM_Stop(&htim1, TIM_CHANNEL_1) == HAL_OK;
     output_stopped = stopped;
-    V_pid->reset(); // TIM2 cannot access the controller while output_running is false.
+    voltage_pid.reset(); // TIM2 cannot access the controller while output_running is false.
     __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_1, 0U);
     return stopped;
 }
 
-namespace
-{
-bool startOutput()
-{
-    if (output_running.load(std::memory_order_acquire))
-    {
+bool startOutput() {
+    if (output_running.load(std::memory_order_acquire)) {
         return true;
     }
-    V_pid->reset();
+    voltage_pid.reset();
     __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_1, 0U);
     // A failed HAL operation is not proof that the physical output is stopped.
     output_stopped = false;
-    if (HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_1) != HAL_OK)
-    {
+    if (HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_1) != HAL_OK) {
         return false;
     }
     output_running.store(true, std::memory_order_release);
     return true;
 }
 
-void applyParameters(const Torque::Parameters& parameters, float max_voltage)
-{
+void applyParameters(const Torque::Parameters& parameters, Torque::FeedbackFilter& filter) {
     const bool noise_changed = parameters.process_noise != torque_parameters.process_noise ||
                                parameters.measurement_noise != torque_parameters.measurement_noise;
-    torque_parameters = parameters; // Same task owns configuration and the Kalman estimator.
-    if (noise_changed)
-    {
-        torque_filter->configure(parameters.process_noise, parameters.measurement_noise);
+    torque_parameters = parameters;
+    if (noise_changed) {
+        filter.configure(parameters.process_noise, parameters.measurement_noise);
     }
-    const uint32_t primask = __get_PRIMASK();
-    __disable_irq();
-    torque_pid->setConfig({parameters.kp, parameters.ki, parameters.kd, max_voltage});
-    torque_pid->reset();
+    const ISRGuard guard;
+    torque_pid.setConfig(torqueConfig(parameters));
+    torque_pid.reset();
     torque_target = std::min(torque_target, parameters.torque_limit);
-    __set_PRIMASK(primask);
 }
 
-bool parameterValue(Torque::Parameters& parameters, uint32_t id, float*& value)
-{
+using ParameterMember = float Torque::Parameters::*;
+
+ParameterMember parameterMember(uint32_t id) {
     using Id = host_protocol::ParameterId;
-    switch (static_cast<Id>(id))
-    {
-    case Id::Kp: value = &parameters.kp; break;
-    case Id::Ki: value = &parameters.ki; break;
-    case Id::Kd: value = &parameters.kd; break;
-    case Id::ProcessNoise: value = &parameters.process_noise; break;
-    case Id::MeasurementNoise: value = &parameters.measurement_noise; break;
-    case Id::TorqueLimit: value = &parameters.torque_limit; break;
-    default: return false;
+    switch (static_cast<Id>(id)) {
+    case Id::Kp: return &Torque::Parameters::kp;
+    case Id::Ki: return &Torque::Parameters::ki;
+    case Id::Kd: return &Torque::Parameters::kd;
+    case Id::ProcessNoise: return &Torque::Parameters::process_noise;
+    case Id::MeasurementNoise: return &Torque::Parameters::measurement_noise;
+    case Id::TorqueLimit: return &Torque::Parameters::torque_limit;
+    default: return nullptr;
     }
-    return true;
+}
+
+void readFlags(host_protocol::Response& response) {
+    const ISRGuard guard;
+    response.torque_enabled = torque_enabled;
+    response.feedback_valid = torque_feedback_valid;
 }
 } // namespace
 
-void Control::invalidateTorqueFeedback()
-{
-    const uint32_t primask = __get_PRIMASK();
-    __disable_irq();
-    const bool active = torque_enabled;
-    torque_feedback_valid = false;
-    __set_PRIMASK(primask);
-    // Invalid torque must stop its own loop, not change the existing manual voltage mode.
-    if (active) Control::stopOutput();
+namespace Control {
+void configure(const Torque::Parameters& parameters) {
+    voltage_pid.setConfig({
+        .Kp = 5000.0f, .Ki = 20.0f, .Kd = 0.0f, .abs_output_max = PwmCountMax,
+    });
+    torque_pid.setConfig(torqueConfig(parameters));
+    torque_parameters = parameters;
 }
 
-void Control::updateTorqueFeedback(float signed_torque)
-{
-    float filtered;
-    if (torque_filter->update(signed_torque, filtered))
-    {
-        Torque_feedback.store(filtered, std::memory_order_relaxed);
-        const uint32_t primask = __get_PRIMASK();
-        __disable_irq();
-        torque_feedback_valid = true;
-        __set_PRIMASK(primask);
-    }
-    else
-    {
-        Control::invalidateTorqueFeedback();
-    }
-}
-
-void Host_update(float max_voltage)
-{
-    using Type = host_protocol::CommandType;
-    using Result = host_protocol::Result;
-    host_protocol::Command command;
-    if (!Host_->takeCommand(command))
-    {
+void voltageTick(float measured_voltage) {
+    voltage_feedback.store(measured_voltage, std::memory_order_relaxed);
+    if (!output_running.load(std::memory_order_acquire)) {
+        __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_1, 0U);
         return;
     }
-    host_protocol::Response response{command.type, command.sequence, Result::Ok, 0.0f, false, false};
-    const uint32_t initial_primask = __get_PRIMASK();
-    __disable_irq();
-    response.torque_enabled = torque_enabled;
-    response.feedback_valid = torque_feedback_valid;
-    __set_PRIMASK(initial_primask);
-    switch (command.type)
+    const float pwm_output = voltage_pid.calc(voltage_target.load(std::memory_order_relaxed),
+        measured_voltage);
+    __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_1,
+        static_cast<uint32_t>(std::clamp(pwm_output, 0.0f, PwmCountMax)));
+}
+
+void torqueTick() {
+    if (!torque_enabled || !torque_feedback_valid ||
+        !output_running.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (torque_target == 0.0f) {
+        torque_pid.reset();
+        torque_pid.setOutputMax(0.0f);
+        voltage_target.store(0.0f, std::memory_order_relaxed);
+        return;
+    }
+    // Bound before division so even a very large finite target cannot overflow.
+    const float feedforward = std::min(torque_target, MaxVoltage * TorquePerVolt) / TorquePerVolt;
+    const float voltage_limit = std::min(feedforward + TorqueVoltageMargin, MaxVoltage);
+    torque_pid.setOutputMax(voltage_limit);
+    // Use the driver's feedforward and anti-windup, with unchanged discrete gains.
+    const float voltage = torque_pid.calc(torque_target,
+        torque_feedback.load(std::memory_order_relaxed),
+        feedforward);
+    if (!std::isfinite(voltage)) {
+        torque_enabled = false;
+        torque_pid.reset();
+        output_running.store(false, std::memory_order_release);
+        voltage_target.store(0.0f, std::memory_order_relaxed);
+        return;
+    }
+    voltage_target.store(std::clamp(voltage, 0.0f, voltage_limit), std::memory_order_relaxed);
+}
+
+float voltageFeedback() {
+    return voltage_feedback.load(std::memory_order_relaxed);
+}
+
+float torqueFeedback() {
+    return torque_feedback.load(std::memory_order_relaxed);
+}
+
+void updateTorqueFeedback(float filtered) {
+    torque_feedback.store(filtered, std::memory_order_relaxed);
+    const ISRGuard guard;
+    torque_feedback_valid = true;
+}
+
+void invalidateTorqueFeedback() {
+    bool active;
     {
+        const ISRGuard guard;
+        active = torque_enabled;
+        torque_feedback_valid = false;
+    }
+    // Invalid torque must stop its own loop, not change the existing manual voltage mode.
+    if (active) stopOutput();
+}
+
+host_protocol::Response handleCommand(const host_protocol::Command& command,
+    Torque::FeedbackFilter& filter, Torque::ParameterStorage& storage) {
+    using Type = host_protocol::CommandType;
+    using Result = host_protocol::Result;
+    host_protocol::Response response{command.type, command.sequence, Result::Ok, 0.0f, false, false};
+    readFlags(response);
+    switch (command.type) {
     case Type::SetVoltage:
-        if (!std::isfinite(command.value) || command.value < 0.0f || command.value > max_voltage)
-        {
+        if (!std::isfinite(command.value) || command.value < 0.0f || command.value > MaxVoltage) {
             response.result = Result::InvalidValue;
-        }
-        else if (command.value == 0.0f)
-        {
-            if (!Control::stopOutput()) response.result = Result::HardwareError;
-        }
-        else if (response.torque_enabled)
-        {
+        } else if (command.value == 0.0f) {
+            if (!stopOutput()) response.result = Result::HardwareError;
+        } else if (response.torque_enabled) {
             response.result = Result::ModeConflict;
-        }
-        else if (!startOutput())
-        {
+        } else if (!startOutput()) {
             response.result = Result::HardwareError;
-        }
-        else
-        {
-            V_target.store(command.value, std::memory_order_relaxed);
+        } else {
+            voltage_target.store(command.value, std::memory_order_relaxed);
             response.value = command.value;
         }
         break;
     case Type::SetTorque:
         if (!std::isfinite(command.value) || command.value < 0.0f ||
-            command.value > torque_parameters.torque_limit)
-        {
+            command.value > torque_parameters.torque_limit) {
             response.result = Result::InvalidValue;
-        }
-        else
-        {
-            const uint32_t primask = __get_PRIMASK();
-            __disable_irq();
-            torque_target = command.value;
-            __set_PRIMASK(primask);
+        } else {
+            {
+                const ISRGuard guard;
+                torque_target = command.value;
+            }
             response.value = command.value;
         }
         break;
     case Type::SetTorqueEnabled:
-        if (command.argument > 1U)
-        {
+        if (command.argument > 1U) {
             response.result = Result::InvalidValue;
-        }
-        else if (command.argument == 0U)
-        {
-            if (!Control::stopOutput()) response.result = Result::HardwareError;
-        }
-        else if (!response.feedback_valid)
-        {
+        } else if (command.argument == 0U) {
+            if (!stopOutput()) response.result = Result::HardwareError;
+        } else if (!response.feedback_valid) {
             response.result = Result::NotReady;
-        }
-        else if (!Control::stopOutput() || !startOutput())
-        {
+        } else if (!stopOutput() || !startOutput()) {
             response.result = Result::HardwareError;
-        }
-        else
-        {
-            const uint32_t primask = __get_PRIMASK();
-            __disable_irq();
-            torque_enabled = true;
-            __set_PRIMASK(primask);
+        } else {
+            {
+                const ISRGuard guard;
+                torque_enabled = true;
+            }
             response.value = 1.0f;
         }
         break;
     case Type::SetParameter:
-    case Type::GetParameter:
-    {
-        auto parameters = torque_parameters;
-        float* value = nullptr;
-        if (!parameterValue(parameters, command.argument, value))
-        {
+    case Type::GetParameter: {
+        const auto member = parameterMember(command.argument);
+        if (member == nullptr) {
             response.result = Result::InvalidValue;
-        }
-        else if (command.type == Type::GetParameter)
-        {
-            response.value = *value;
-        }
-        else
-        {
-            *value = command.value;
-            if (!Torque::isValid(parameters))
-            {
+        } else if (command.type == Type::GetParameter) {
+            response.value = torque_parameters.*member;
+        } else {
+            auto parameters = torque_parameters;
+            parameters.*member = command.value;
+            if (!Torque::isValid(parameters)) {
                 response.result = Result::InvalidValue;
-            }
-            else
-            {
-                applyParameters(parameters, max_voltage);
-                response.value = *value;
+            } else {
+                applyParameters(parameters, filter);
+                response.value = command.value;
             }
         }
         break;
     }
     case Type::SaveParameters:
-        if (response.torque_enabled || !output_stopped || V_target.load(std::memory_order_relaxed) != 0.0f)
-        {
+        if (response.torque_enabled || !output_stopped ||
+            voltage_target.load(std::memory_order_relaxed) != 0.0f) {
             response.result = Result::OutputActive;
-        }
-        else
-        {
-            const auto status = parameter_storage->save(torque_parameters, true);
+        } else {
+            const auto status = storage.save(torque_parameters, true);
             response.value = static_cast<float>(status);
             if (status != Torque::ParameterStorage::Status::Ok) response.result = Result::StorageError;
         }
@@ -234,11 +261,7 @@ void Host_update(float max_voltage)
         response.result = Result::InvalidValue;
         break;
     }
-    const uint32_t primask = __get_PRIMASK();
-    __disable_irq();
-    response.torque_enabled = torque_enabled;
-    response.feedback_valid = torque_feedback_valid;
-    __set_PRIMASK(primask);
-    // takeCommand reserves this one response slot until DMA accepts the reply.
-    Host_->publishResponse(response);
+    readFlags(response);
+    return response;
 }
+} // namespace Control

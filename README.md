@@ -18,14 +18,15 @@
 | --- | --- |
 | `Motor_test.ioc` | CubeMX 外设、时钟、DMA、中断及 RTOS 配置 |
 | `Core/` | CubeMX 生成的初始化、IRQ 分发和 HAL/RTOS 配置 |
-| `UserCode/app.cpp` | 原有初始化、采样/通信任务；TIM2 电压内环与 TIM3 扭矩外环接入 |
-| `UserCode/control.cpp` | 应用层命令执行、参数映射、输出启停和反馈交接；不实现 PID 或协议算法 |
-| `UserCode/tasks.cpp` | 原有两个业务任务的栈、控制块、创建及失败清理；不增加任务或改变频率 |
+| `UserCode/app.cpp`、`app.hpp` | 持有 ADC DMA 缓冲、ADS1220、滤波器、UART 和存储对象；编排采样与发送任务 |
+| `UserCode/startup.cpp` | FreeRTOS `Init`、启动顺序、回滚、诊断和定时器回调接线 |
+| `UserCode/control.cpp` | 持有 PID 和控制状态，运行电压内环与扭矩外环，处理控制命令 |
+| `UserCode/tasks.cpp` | 直接提供业务任务的静态栈和控制块；创建任务并传入运行期上下文 |
 | `UserCode/ADS1220/` | 外部 ADC 驱动及使用案例 |
 | `UserCode/HostCommunication/` | 上位机协议、CRC 校验和 UART DMA 收发 |
 | `UserCode/parameters/` | 扭矩 PID、卡尔曼 Q/R 与目标上限的双页 Flash 存储接口 |
 | `UserCode/torque/` | 复用 Math::EKF 的扭矩幅值滤波适配 |
-| `UserCode/arena.cpp` | 全局 C++ `new` 使用的 4 KB 静态线性分配区；支持 DMA 类对象的 C++17 对齐分配，单块内存不回收 |
+| `UserCode/arena.cpp` | 保留全局 `new` 的 4 KB 静态线性分配策略；当前启动和业务任务不再向它分配 |
 | `libs/result/` | 可独立复用的 C++23 `std::expected` 薄封装 |
 | `Modules/BasicComponents/` | Git 子模块，由 cpkg 管理组件依赖 |
 | `Drivers/`、`Middlewares/` | STM32 HAL、CMSIS、FreeRTOS |
@@ -82,22 +83,22 @@ ADS1220 当前使用 AIN0-AIN1 差分输入、128 倍增益、正常模式 20 SP
 
 启动由 FreeRTOS 的 `Init` 任务组织：
 
-1. 在初始化路径 `new` 创建长期存活的类对象，读取已保存参数；没有有效记录时使用默认值，参数区布局非法则终止启动。
+1. 使用有静态生命周期的对象读取已保存参数；没有有效记录时使用默认值，参数区布局非法则终止启动。构造对象只绑定依赖，不启动外设。
 2. 初始化 ADS1220，执行内部短接偏移校准；启动板载 ADC 校准及循环 DMA。
 3. 无负载等待 1 秒后，以约 60 ms 间隔平均 32 次有效传感器读数，保存业务零点。
-4. 初始化主机串口接收，创建两个 PID 与卡尔曼对象，启动 TIM2/TIM3 中断；此时 PWM 仍保持停止。
-5. 启动原有采样、发送任务后退出初始化任务。两项业务任务使用已启用的静态任务分配接口，栈和控制块从现有 4 KB 启动区分配；采样栈 1024 B、发送栈 512 B，避免继续挤占 3 KB RTOS 堆。不增加任务或修改 CubeMX 生成配置。
+4. 初始化主机串口接收，配置两个 PID 与卡尔曼滤波器，启动 TIM2/TIM3 中断；此时 PWM 仍保持停止。
+5. 创建采样、发送任务，全部成功后发布就绪状态并退出 `Init`。两项任务使用独立的静态栈和控制块，栈仍为 1024 B 和 512 B，不从 arena 或 RTOS 堆分配。不改变任务周期或 CubeMX 配置。
 
-启动步骤用 `std::expected` 报告失败。调试器可查看 `Startup::boot_diagnostics.failure` 的步骤和原始状态码（UART 另有子步骤），以及 `cleanup` 中独立记录的回滚错误。启动失败时不放行控制和发送任务，并尝试回收已启动的任务、定时器、UART RX、ADC DMA 和 ADS1220；清理失败不覆盖首个故障。PWM 在启动成功并收到合法命令前不会使能。
+启动步骤用 `result`（`std::expected` 的类型别名）报告失败。调试器可以查看 `boot_diagnostics.failure` 的步骤和原始状态码（UART 另有子步骤），以及 `boot_diagnostics.cleanup` 中独立记录的回滚错误。启动失败时不放行业务任务，并尝试回收已启动的任务、定时器、UART RX、ADC DMA 和 ADS1220；清理失败不覆盖首个故障。PWM 在启动成功并收到合法命令前不会使能。
 
 内部短接校准消除 ADC 自身偏移；无载归零消除当前传感器链路的零点。**若在启动阶段施加载荷，这部分载荷也会被当作零点扣除。**
 
 | 执行位置 | 工作内容 |
 | --- | --- |
-| `Task_get_torque` | 消费有序命令、执行参数与保存操作；读取 ADS1220，新样本换算为扭矩幅值并更新卡尔曼估计，随后延时 1 tick |
-| `TIM2_Vout_pid_PeriodElapsedCallback` | 读取板载 ADC 电压；输出运行时执行原电压 PID，停止时将 PWM 比较值保持为零 |
-| `TIM3_Torque_pid_PeriodElapsedCallback` | 已启用且反馈有效时，调用 cpkg `PIDMotor::calc(ref, fdb, ff)`；前馈与动态电压上限按目标扭矩计算 |
-| `Task_host_communication` | 每轮延时 10 tick，优先发送命令应答，没有待发应答时上传测量反馈；DMA 忙时保留应答、跳过反馈 |
+| `AppRuntime::sampleTask` | 消费有序命令、执行参数与保存操作；读取 ADS1220，新样本换算为扭矩幅值并更新卡尔曼估计，随后延时 1 tick |
+| TIM2 → `Control::voltageTick` | 读取板载 ADC 电压；输出运行时执行电压 PID，停止时将 PWM 比较值保持为零 |
+| TIM3 → `Control::torqueTick` | 已启用且反馈有效时，调用 cpkg `PIDMotor::calc(ref, fdb, ff)`；前馈与动态电压上限按目标扭矩计算 |
+| `AppRuntime::transmitTask` | 每轮延时 10 tick，优先发送命令应答，没有待发应答时上传测量反馈；DMA 忙时保留应答、跳过反馈 |
 
 ADS1220 的 `update()` 未就绪时立即返回 `NotReady`；就绪后仍使用同步 HAL SPI 收发。它不等待一次 ADC 转换，不意味着整个驱动都是异步接口。采样任务只在读取成功时发布新测量值。
 
@@ -208,7 +209,7 @@ g++ -std=c++17 -Wall -Wextra -Werror -Itests/parameters -IUserCode/parameters -I
 以下运行真实应用代码，只有 HAL 和调度是模拟。两次独立进程用于验证上电读取已保存参数，而不是只检查同一对象的缓存；测试生成的 Flash 镜像在恢复校验后删除。
 
 ```text
-g++ -std=c++23 -Wall -Wextra -Werror -fno-pie -no-pie -Wl,--defsym=__torque_parameters_start=0x0801F000,--defsym=__torque_parameters_size=4096 -Itests/torque_application -IUserCode -IUserCode/HostCommunication -Ilibs/result/include -IModules/BasicComponents/protocol/UartRxSync -IModules/BasicComponents/memory/DMABuffer -IModules/BasicComponents/services/watchdog -IModules/BasicComponents/libs/utils/crc -IModules/BasicComponents/libs/control/pid_motor -IModules/BasicComponents/libs/math/EKF -IModules/BasicComponents/libs/math/LinearAlgebra -IModules/BasicComponents/memory/StaticArena tests/torque_application/application.cpp UserCode/control.cpp UserCode/tasks.cpp UserCode/ADS1220/ADS1220.cpp UserCode/HostCommunication/HostCommunication.cpp UserCode/parameters/ParameterStorage.cpp UserCode/arena.cpp Modules/BasicComponents/libs/control/pid_motor/pid_motor.cpp Modules/BasicComponents/services/watchdog/watchdog.cpp -o build/torque-application-test
+g++ -std=c++23 -Wall -Wextra -Werror -fno-pie -no-pie -Wl,--defsym=__torque_parameters_start=0x0801F000,--defsym=__torque_parameters_size=4096 -Itests/torque_application -IUserCode -IUserCode/HostCommunication -Ilibs/result/include -IModules/BasicComponents/protocol/UartRxSync -IModules/BasicComponents/memory/DMABuffer -IModules/BasicComponents/services/watchdog -IModules/BasicComponents/libs/utils/crc -IModules/BasicComponents/libs/control/pid_motor -IModules/BasicComponents/libs/math/EKF -IModules/BasicComponents/libs/math/LinearAlgebra -IModules/BasicComponents/utils tests/torque_application/application.cpp UserCode/app.cpp UserCode/control.cpp UserCode/tasks.cpp UserCode/ADS1220/ADS1220.cpp UserCode/HostCommunication/HostCommunication.cpp UserCode/parameters/ParameterStorage.cpp Modules/BasicComponents/libs/control/pid_motor/pid_motor.cpp Modules/BasicComponents/services/watchdog/watchdog.cpp -o build/torque-application-test
 ./build/torque-application-test --exercise build/torque-application.flash
 ./build/torque-application-test --restore build/torque-application.flash
 ```
