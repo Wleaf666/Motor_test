@@ -145,19 +145,20 @@ ParameterStorage::Status ParameterStorage::load(Parameters& parameters) const
     return findLatest(parameters, generation) < 0 ? Status::NotFound : Status::Ok;
 }
 
-ParameterStorage::Status ParameterStorage::save(const Parameters& parameters, bool output_stopped)
+std::expected<void, ParameterStorage::SaveError> ParameterStorage::save(const Parameters& parameters,
+                                                                       bool output_stopped)
 {
     if (!output_stopped)
     {
-        return Status::OutputActive;
+        return std::unexpected(SaveError{Status::OutputActive, false});
     }
     if (!checkLayout())
     {
-        return Status::InvalidLayout;
+        return std::unexpected(SaveError{Status::InvalidLayout, false});
     }
     if (!isValid(parameters))
     {
-        return Status::InvalidParameters;
+        return std::unexpected(SaveError{Status::InvalidParameters, false});
     }
 
     Parameters previous;
@@ -169,7 +170,7 @@ ParameterStorage::Status ParameterStorage::save(const Parameters& parameters, bo
 
     if (HAL_FLASH_Unlock() != HAL_OK)
     {
-        return Status::UnlockFailed;
+        return std::unexpected(SaveError{Status::UnlockFailed, false});
     }
 
     FLASH_EraseInitTypeDef erase{};
@@ -205,10 +206,15 @@ ParameterStorage::Status ParameterStorage::save(const Parameters& parameters, bo
     }
 
     // Relock on every path after a successful unlock, including erase/program errors.
-    if (HAL_FLASH_Lock() != HAL_OK && result == Status::Ok)
+    const bool relock_failed = HAL_FLASH_Lock() != HAL_OK;
+    if (result != Status::Ok)
     {
-        result = Status::LockFailed;
+        return std::unexpected(SaveError{result, relock_failed});
     }
-    return result;
+    if (relock_failed)
+    {
+        return std::unexpected(SaveError{Status::LockFailed, true});
+    }
+    return {};
 }
 } // namespace Torque

@@ -11,10 +11,10 @@ USART3：115200、8N1，无流控。PC10 为 TX、PC11 为 RX；使用 3.3 V 电
 - 一个长期存活的对象独占 UART；`Init()` 在任务启动前注册回调并开启接收。构造函数不启动硬件。
 - 接收 ISR 把完整帧复制为栈快照，校验后发布到 **容量恰为 8 的 SPSC FIFO**；ISR 不执行 PID、参数修改或 Flash 操作，不分配内存。单生产者为接收 ISR，单消费者为命令任务，32 位原子读写索引采用 release/acquire 交接。
 - FIFO 满时**丢弃新到的帧**，保留原来八条命令，既不覆盖旧命令也不合并目标。无效帧不会修改已排队的命令。序号只用于应答关联，不做去重、重发或乱序保护；丢弃帧没有应答。
-- 命令任务顺序调用 `takeCommand(Command&)`，在任务上下文执行命令，再调用 `publishResponse(Response)`。仅有一个待发应答槽；已有应答时 `publishResponse` 返回 `false`，原应答不变；非有限应答值也返回 `false`。`hasPendingResponse()` 为真时，`takeCommand` 返回 `false` 且不消耗 FIFO。
+- 命令任务顺序调用 `takeCommand(Command&)`，执行命令后调用 `publishResponse(Response)`。发布返回 `expected`：已有应答时报告 `ResponsePending`，原应答不变；非有限应答值报告 `InvalidValue`。`hasPendingResponse()` 为真时，`takeCommand` 不消耗 FIFO。
 - **同一个发送任务独占** `sendPendingResponse()` 和 `SendFeedback()`，优先尝试应答。待发应答与活动 DMA 使用两个不同的持久帧缓冲区。应答只有在 HAL 成功提交 DMA 后才释放待发槽位，随后允许处理下一条命令，即使前一条应答仍在发送。
-- `sendPendingResponse()` 在没有应答时返回 `HAL_OK`，不启动 DMA；提交返回 `HAL_BUSY`、`HAL_ERROR` 或 `HAL_TIMEOUT` 时保留应答供之后重试。未初始化时两种发送方法均返回 `HAL_ERROR`。
-- 两种发送共用原子 TX 所有权标记，不得改写正在 DMA 读取的帧。正常由发送完成回调释放；TX DMA 错误时仍要求成功中止。若回调丢失，下一次发送任务调用会同时检查 **TX DMA 剩余计数为零**、**UART TC 已置位**，两者均满足后调用 `HAL_UART_AbortTransmit()` 清理旧 DMA/TC 中断及 HAL 发送状态，成功后才复用缓冲、提交新帧。DMA 计数非零或 UART 仍在发送末字节时返回 `HAL_BUSY`；中止失败返回 HAL 错误并保留占用和待发应答。RX 错误不释放正常 TX。
+- 两种发送方法返回 `expected<TxState, TxError>`。`Submitted` 表示 HAL 已接受 DMA 提交，不表示发送完成；无待发应答为 `Idle`；前一帧尚未完成或 HAL 提交暂忙为 `Busy`。未初始化、反馈编码失败、HAL 提交或恢复失败用独立的错误阶段报告。`Busy` 和错误均不清除待发应答。
+- 两种发送共用原子 TX 所有权标记，不得改写正在 DMA 读取的帧。正常由发送完成回调释放；TX DMA 错误时仍要求成功中止。若回调丢失，发送任务同时检查 **TX DMA 剩余计数为零**、**UART TC 已置位**，两者均满足后调用 `HAL_UART_AbortTransmit()` 清理旧状态。中止失败是 `Recover` 错误，保留原始 HAL 状态、缓冲占用与待发应答，即使 HAL 返回 `HAL_BUSY` 也不当作正常背压。RX 错误不释放正常 TX。
 
 FIFO 是本模块的固定原子实现：已有 cpkg `libs::RingBuffer` 使用非原子索引，不满足此处 ISR/任务 SPSC 发布要求。CRC、UART 同步和 RX DMA 缓冲继续复用现有依赖。
 

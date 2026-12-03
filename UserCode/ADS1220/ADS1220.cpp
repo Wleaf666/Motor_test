@@ -142,7 +142,7 @@ ADS1220::Status ADS1220::Update()
     }
     if (!Converting_)
     {
-        return LastStatus_ = Status::NotReady;
+        return LastStatus_ = Status::NotConverting;
     }
 
     // 尚未经过完整保守周期时立即返回；不等待、不访问 SPI、不修改测量缓存。

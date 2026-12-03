@@ -22,7 +22,7 @@
  * 硬件约束：
  * - SPI 必须配置为模式 1（CPOL = 0，CPHA = 1）。
  * - 当前类不控制 CS 引脚，调用期间 CS 必须由硬件或外部代码保持为有效低电平。
- * - Update() 不等待 ADC 转换；未到就绪时刻立即返回 NotReady，缓存保持不变。
+ * - Update() 不等待 ADC 转换；转换未就绪返回 NotReady，未在转换则返回 NotConverting，均不改变缓存。
  * - 就绪判断基于 HAL 毫秒时基，支持内部振荡器或 4.096 MHz 外部时钟，不代替 DRDY 在线检测。
  * - 同一个对象不支持多线程并发调用。
  */
@@ -38,7 +38,8 @@ public:
         SpiBusy,               ///< SPI 外设当前忙。
         SpiTimeout,            ///< SPI 发送或接收超时。
         ConfigurationMismatch, ///< 配置寄存器读回值与写入值不一致。
-        NotReady,              ///< 尚未转换完成、已休眠或单次结果已读取。
+        NotReady,              ///< 已启动转换，但尚未到就绪时刻。
+        NotConverting,         ///< 已休眠或单次转换结果已读取。
     };
 
     /**
@@ -236,9 +237,10 @@ public:
     Status Init();
 
     /**
-     * @brief 非等待式检查新转换；未就绪返回 NotReady，就绪才读 SPI 并更新缓存。
-     * @note 单次模式每个 Start() 只允许一次成功读取；休眠后需 Start() 再启动。
-     * @note NotReady 不改变缓存或 HasSample()；成功读取后 HasSample() 为 true。
+     * @brief 非等待式检查新转换；只有转换就绪时才读 SPI 并更新缓存。
+     * @note 已启动但未就绪返回 NotReady；休眠或单次结果已读取则返回 NotConverting。
+     * @note 两种状态均不访问 SPI，也不改变缓存或 HasSample()；成功读取后 HasSample() 为 true。
+     * @note 休眠或读取单次结果后，调用 Start() 可启动新的转换。
      * @note 不调用 HAL_Delay()，但就绪后仍使用带超时的同步 HAL SPI，并非 DMA 异步接口。
      * @note 无 DRDY 时采用带裕量的毫秒时基判断；实际读频低于标称 SPS，尤其高速档。
      */
@@ -248,7 +250,7 @@ public:
      * @brief 应用一套完整配置。
      * @note 初始化前只保存配置；运行时写入、校验并启动转换，必要时自动校准。
      * @note 失败后恢复原配置并验证；恢复失败则禁止采样，必须重新 Init()。
-     * @note 配置成功后旧缓存清零；下次有效转换前 Update() 立即返回 NotReady。
+     * @note 运行时配置成功后旧缓存清零；新转换尚未就绪时 Update() 返回 NotReady。
      */
     Status Configure(const Config& config);
 

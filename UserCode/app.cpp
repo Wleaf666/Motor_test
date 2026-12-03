@@ -40,7 +40,10 @@ void AppRuntime::sampleOnce() {
     host_protocol::Command command;
     if (host_.takeCommand(command)) {
         // The one response slot stays reserved until DMA accepts the reply.
-        host_.publishResponse(Control::handleCommand(command, filter_, storage_));
+        const auto response = Control::handleCommand(command, filter_, storage_);
+        if (const auto published = host_.publishResponse(response); !published) {
+            last_publish_error_ = published.error();
+        }
     }
     auxiliary_voltage_ = adc_samples_[0] / AdcMax * AdcReference;
 
@@ -52,9 +55,11 @@ void AppRuntime::sampleOnce() {
         if (filter_.update(signed_torque, filtered)) {
             Control::updateTorqueFeedback(filtered);
         } else {
+            filter_fault_ = true;
             Control::invalidateTorqueFeedback();
         }
     } else if (status != ADS1220::Status::NotReady) {
+        last_sensor_error_ = status;
         Control::invalidateTorqueFeedback();
     }
 }
@@ -79,8 +84,11 @@ void AppRuntime::transmitTask(void* argument) {
     for (;;) {
         // At 1 kHz the sender runs every 10 ms; responses take priority over telemetry.
         osDelay(10);
-        app.tx_status_ = app.host_.hasPendingResponse()
+        const auto outcome = app.host_.hasPendingResponse()
             ? app.host_.sendPendingResponse()
             : app.host_.SendFeedback(Control::voltageFeedback(), Control::torqueFeedback());
+        if (!outcome) {
+            app.last_tx_error_ = outcome.error();
+        }
     }
 }

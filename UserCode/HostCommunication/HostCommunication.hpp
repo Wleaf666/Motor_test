@@ -35,20 +35,34 @@ public:
     // Boot rollback only, before the TX task is allowed to run.
     [[nodiscard]] HAL_StatusTypeDef abortStartupReceive();
     bool takeCommand(host_protocol::Command& command);
-    // 单生产者；已有待发应答或 value 非有限数时返回 false，不覆盖原应答。
-    bool publishResponse(const host_protocol::Response& response);
+    enum class PublishError : uint8_t { ResponsePending, InvalidValue };
+    // A pending response is never overwritten, including when the new value is invalid.
+    [[nodiscard]] std::expected<void, PublishError> publishResponse(const host_protocol::Response& response);
     bool hasPendingResponse() const;
-    // 无应答时返回 HAL_OK；提交失败保留应答，成功提交即释放应答槽位。
-    HAL_StatusTypeDef sendPendingResponse();
-    // HAL_BUSY 表示上一帧仍在发送；调用方跳过本周期，不覆盖 DMA 缓冲。
-    HAL_StatusTypeDef SendFeedback(float voltage, float torque);
+    enum class TxState : uint8_t { Submitted, Idle, Busy };
+    enum class TxStep : uint8_t { NotInitialized, Recover, EncodeFeedback, Submit };
+    struct TxError
+    {
+        TxStep step;
+        HAL_StatusTypeDef hal_status = HAL_OK; // Meaningful for Recover or Submit.
+    };
+    using TxResult = std::expected<TxState, TxError>;
+
+    // Only successful DMA submission releases the response slot.
+    [[nodiscard]] TxResult sendPendingResponse();
+    [[nodiscard]] TxResult SendFeedback(float voltage, float torque);
 
 private:
     using Receiver = protocol::UartRxSync<1, host_protocol::FrameSize, true>;
 
     bool CheckConfig() const;
     // Single TX task only: never recycle storage before DMA and the UART wire are complete.
-    HAL_StatusTypeDef acquireTx();
+    struct TxAccess
+    {
+        bool acquired = false;
+        HAL_StatusTypeDef recovery_status = HAL_OK;
+    };
+    TxAccess acquireTx();
     std::expected<void, InitError> RegisterCallbacks();
     static HostCommunication* FromHandle(UART_HandleTypeDef* huart);
     static void RxCompleteCallback(UART_HandleTypeDef* huart);

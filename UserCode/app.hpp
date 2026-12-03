@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 
 // The application owns the peripheral adapters, DMA buffer and estimator. Startup
 // configures them before releasing the tasks; control keeps its own loop state.
@@ -39,7 +40,11 @@ private:
     alignas(std::uint32_t) std::array<std::uint16_t, 2> adc_samples_{};
     float torque_bias_ = 0.0f;
     float auxiliary_voltage_ = 5.0f;
-    HAL_StatusTypeDef tx_status_ = HAL_OK;
+    // Last faults remain visible in the debugger across later successful cycles.
+    std::optional<HostCommunication::PublishError> last_publish_error_;
+    std::optional<HostCommunication::TxError> last_tx_error_;
+    ADS1220::Status last_sensor_error_ = ADS1220::Status::Ok;
+    bool filter_fault_ = false;
     static_assert(std::atomic<bool>::is_always_lock_free);
     std::atomic<bool> tasks_ready_{false};
 };

@@ -100,13 +100,15 @@ ADS1220 当前使用 AIN0-AIN1 差分输入、128 倍增益、正常模式 20 SP
 | TIM3 → `Control::torqueTick` | 已启用且反馈有效时，调用 cpkg `PIDMotor::calc(ref, fdb, ff)`；前馈与动态电压上限按目标扭矩计算 |
 | `AppRuntime::transmitTask` | 每轮延时 10 tick，优先发送命令应答，没有待发应答时上传测量反馈；DMA 忙时保留应答、跳过反馈 |
 
-ADS1220 的 `update()` 未就绪时立即返回 `NotReady`；就绪后仍使用同步 HAL SPI 收发。它不等待一次 ADC 转换，不意味着整个驱动都是异步接口。采样任务只在读取成功时发布新测量值。
+ADS1220 的 `Update()` 返回 `NotReady` 时表示转换仍在进行，采样任务等待下一轮，不发布旧数据。`NotConverting`（例如进入休眠）和 SPI 故障都会使扭矩反馈失效，关闭扭矩闭环但不误停手动电压模式。准备好后仍使用同步 HAL SPI 收发。
 
 扭矩 PID 的 `Kp/Ki/Kd` 直接交给 `PIDMotor`，采样周期已融入离散参数，不额外乘除 `dt`。TIM3 的 100 Hz 不等于传感器新数据率：当前驱动在 Normal20 下至少等待 57 ms 后才再次读取，卡尔曼只处理新读数。默认 `Kp=1, Ki=0, Kd=0, Q=0.01, R=0.01, TorqueLimit=3` 仅是起始调试值，不是已实板整定的稳定性保证。
 
-扭矩外环采用暂定标定 **1 V 对应 0.5 N·m**：前馈保持 `Vff=min(目标扭矩/0.5,18 V)`，非零目标的电压上限为 `Vmax=min(Vff+0.5 V,18 V)`。TIM3 将 Vmax 交给库 `setOutputMax()`，仍以 Vff 作为前馈传入 `calc()`；0.5 V 仅增加 PID 补偿空间，不加到前馈，不修改离散增益或重写 PID。目标 3 N·m 时前馈 6 V、电压目标最多 6.5 V，零目标仍为 0 V，不保留 0.5 V 输出。目标降低后下一次 TIM3 使用更低上限；持续零扭矩读数不能使其越过上限。该比例待实板标定，软件限制不保证实测电压无过冲，不等于硬件过压保护。手动电压模式仍为 0～18 V，不套用扭矩动态上限。
+扭矩外环采用暂定标定 **1 V 对应 0.5 N·m**：前馈保持 `Vff=min(目标扭矩/0.5,18 V)`，非零目标的电压上限为 `Vmax=min(Vff+1.5 V,18 V)`。TIM3 将 Vmax 交给库 `setOutputMax()`，仍以 Vff 作为前馈传入 `calc()`；1.5 V 仅增加 PID 补偿空间，不加到前馈。目标 3 N·m 时前馈 6 V、电压目标最多 7.5 V，零目标仍为 0 V。目标降低后下一次 TIM3 使用更低上限；持续零扭矩读数不能使其越过上限。该比例待实板标定，软件限制不保证实测电压无过冲，不等于硬件过压保护。手动电压模式仍为 0～18 V，不套用扭矩动态上限。
 
 关闭扭矩环会清空两个 PID 状态并停止 PWM；使能需要有效反馈和显式命令。原 0 V 电压命令在任意模式下均停止输出；扭矩模式下非零电压命令返回 `ModeConflict`。SPI/数值错误使扭矩环关闭，不会在反馈恢复后自行重新使能。`TorqueLimit` 仍只限制目标值；前馈换算比例目前为编译期常量，不新增串口参数或 Flash 字段。
+
+PWM 启停失败时，命令应答仍为 `HardwareError`；调试器中的 `control_diagnostics.pwm` 保留操作和原始 HAL 状态。停止失败时软件仍撤销输出许可并置零比较值，但不宣称 PWM 已物理停止，Flash 保存仍被拒绝。UART 提交的 `Busy` 是正常背压；真正的提交、恢复、发布错误保留在 `AppRuntime` 的 `last_*_error_` 字段中，后续成功不覆盖最近一次故障。
 
 任务与 ISR 之间的独立共享浮点值采用无锁 `std::atomic<float>` 交接；目标、使能和 PID 配置通过短中断临界区与 TIM3 串行化。电压与扭矩不保证来自同一采样时刻。当前工作区无命令应答时反馈约为 100 Hz；调参期间应答优先，反馈会让位，不是硬实时周期；上报加快不提高扭矩新测量率。
 
@@ -183,14 +185,14 @@ cmake --build --preset Debug
 
 `Torque::ParameterStorage` 保存六个参数：`Kp/Ki/Kd/Q/R/torque_limit`，不保存运行目标和使能状态。布局版本为 2，旧截止频率布局不兼容。调用方传入上述链接区域；存储实现还会核对区域确为芯片 Flash 的末尾两页。两页交替写入，CRC-16/CCITT-FALSE 校验记录，最后写提交标记，读回比对后返回结果。加载选择最新有效记录，损坏或未完成的新记录不会覆盖上一份有效参数；没有有效记录时返回 `NotFound`，由应用选择明确的默认参数。
 
-保存是同步操作，必须由单个任务独占 Flash。调用方必须先实际停止输出，并禁止其他路径在保存期间重新启动，才能传入 `output_stopped=true`；零目标本身不是输出已停止的证明。传入 false 时不会擦写。擦除、编程、读回和重新加锁失败均有独立状态；保存失败后不能假定 Flash 已重新锁定。存储层要求所有参数有限，PID 增益和 Q 非负，R 和目标上限大于零；这些数值检查不构成机械安全边界。
+保存是同步操作，必须由单个任务独占 Flash。调用方必须先实际停止输出，并禁止其他路径在保存期间重新启动，才能传入 `output_stopped=true`；零目标本身不是输出已停止的证明。传入 false 时不会擦写。保存用 `std::expected` 返回结果；`SaveError.status` 保留主要错误，`relock_failed` 单独指示重新加锁失败，两者同时失败也不会丢失。调试器可从 `control_diagnostics.storage` 查看，线上状态码仍只报告主要错误。存储层要求所有参数有限，PID 增益和 Q 非负，R 和目标上限大于零；这些数值检查不构成机械安全边界。
 
 这些恢复保证针对可读的有效 Flash 记录，不代表电源异常期间的硬件可靠性认证。主机测试未模拟 Flash ECC/NMI、低电压写入或真实器件寿命；全片擦除、读保护变更或烧录器擦除参数页仍会丢失参数。应用只在收到显式保存命令且 PWM 已停止时写入，重启恢复参数但保留零目标和关闭状态。
 
-主机回归需要完整支持 C++17 的编译器（旧版 MinGW GCC 6.3 不满足）；例如在 WSL 的工程目录运行：
+参数存储主机回归需要支持 C++23 `<expected>` 的编译器，例如在 WSL 的工程目录运行：
 
 ```text
-g++ -std=c++17 -Wall -Wextra -Werror -Itests/parameters -IUserCode/parameters -IModules/BasicComponents/libs/utils/crc UserCode/parameters/ParameterStorage.cpp tests/parameters/storage.cpp -o build/parameter-storage-test
+g++ -std=c++23 -Wall -Wextra -Werror -Itests/parameters -IUserCode/parameters -IModules/BasicComponents/libs/utils/crc UserCode/parameters/ParameterStorage.cpp tests/parameters/storage.cpp -o build/parameter-storage-test
 ./build/parameter-storage-test
 ```
 
@@ -210,6 +212,7 @@ g++ -std=c++17 -Wall -Wextra -Werror -Itests/parameters -IUserCode/parameters -I
 
 ```text
 g++ -std=c++23 -Wall -Wextra -Werror -fno-pie -no-pie -Wl,--defsym=__torque_parameters_start=0x0801F000,--defsym=__torque_parameters_size=4096 -Itests/torque_application -IUserCode -IUserCode/HostCommunication -Ilibs/result/include -IModules/BasicComponents/protocol/UartRxSync -IModules/BasicComponents/memory/DMABuffer -IModules/BasicComponents/services/watchdog -IModules/BasicComponents/libs/utils/crc -IModules/BasicComponents/libs/control/pid_motor -IModules/BasicComponents/libs/math/EKF -IModules/BasicComponents/libs/math/LinearAlgebra -IModules/BasicComponents/utils tests/torque_application/application.cpp UserCode/app.cpp UserCode/control.cpp UserCode/tasks.cpp UserCode/ADS1220/ADS1220.cpp UserCode/HostCommunication/HostCommunication.cpp UserCode/parameters/ParameterStorage.cpp Modules/BasicComponents/libs/control/pid_motor/pid_motor.cpp Modules/BasicComponents/services/watchdog/watchdog.cpp -o build/torque-application-test
+./build/torque-application-test --runtime-errors
 ./build/torque-application-test --exercise build/torque-application.flash
 ./build/torque-application-test --restore build/torque-application.flash
 ```

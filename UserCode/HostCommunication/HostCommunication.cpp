@@ -56,14 +56,19 @@ bool HostCommunication::takeCommand(host_protocol::Command& command)
     return true;
 }
 
-bool HostCommunication::publishResponse(const host_protocol::Response& response)
+std::expected<void, HostCommunication::PublishError>
+HostCommunication::publishResponse(const host_protocol::Response& response)
 {
-    if (hasPendingResponse() || !host_protocol::encodeResponse(response, pending_response_))
+    if (hasPendingResponse())
     {
-        return false;
+        return std::unexpected(PublishError::ResponsePending);
+    }
+    if (!host_protocol::encodeResponse(response, pending_response_))
+    {
+        return std::unexpected(PublishError::InvalidValue);
     }
     response_pending_.store(true, std::memory_order_release);
-    return true;
+    return {};
 }
 
 bool HostCommunication::hasPendingResponse() const
@@ -71,7 +76,7 @@ bool HostCommunication::hasPendingResponse() const
     return response_pending_.load(std::memory_order_acquire);
 }
 
-HAL_StatusTypeDef HostCommunication::acquireTx()
+HostCommunication::TxAccess HostCommunication::acquireTx()
 {
     if (TxBusy_.load(std::memory_order_acquire))
     {
@@ -81,77 +86,74 @@ HAL_StatusTypeDef HostCommunication::acquireTx()
         if (__HAL_DMA_GET_COUNTER(uart->hdmatx) != 0U ||
             __HAL_UART_GET_FLAG(uart, UART_FLAG_TC) == RESET)
         {
-            return HAL_BUSY;
+            return {};
         }
         // Quiesce old DMA/TC interrupts and restore HAL state before starting another frame.
         // No timeout, busy-wait, reinitialization or application-side register writes.
         const auto status = HAL_UART_AbortTransmit(uart);
         if (status != HAL_OK)
         {
-            return status;
+            return {false, status};
         }
         TxBusy_.store(false, std::memory_order_release);
     }
 
     bool expected = false;
-    return TxBusy_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)
-        ? HAL_OK : HAL_BUSY;
+    return {TxBusy_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)};
 }
 
-HAL_StatusTypeDef HostCommunication::sendPendingResponse()
+HostCommunication::TxResult HostCommunication::sendPendingResponse()
 {
     if (!Initialized_)
     {
-        return HAL_ERROR;
+        return std::unexpected(TxError{TxStep::NotInitialized});
     }
     if (!hasPendingResponse())
     {
-        return HAL_OK;
+        return TxState::Idle;
     }
-    const auto acquired = acquireTx();
-    if (acquired != HAL_OK)
-    {
-        return acquired;
-    }
+    const auto access = acquireTx();
+    if (access.recovery_status != HAL_OK)
+        return std::unexpected(TxError{TxStep::Recover, access.recovery_status});
+    if (!access.acquired) return TxState::Busy;
+
     TxBuffer_ = pending_response_;
     const auto status = HAL_UART_Transmit_DMA(huart(), TxBuffer_.data(), TxBuffer_.size());
     if (status == HAL_OK)
     {
         response_pending_.store(false, std::memory_order_release);
+        return TxState::Submitted;
     }
-    else
-    {
-        TxBusy_.store(false, std::memory_order_release);
-    }
-    return status;
+    TxBusy_.store(false, std::memory_order_release);
+    if (status == HAL_BUSY) return TxState::Busy;
+    return std::unexpected(TxError{TxStep::Submit, status});
 }
 
-HAL_StatusTypeDef HostCommunication::SendFeedback(float voltage, float torque)
+HostCommunication::TxResult HostCommunication::SendFeedback(float voltage, float torque)
 {
     if (!Initialized_)
     {
-        return HAL_ERROR;
+        return std::unexpected(TxError{TxStep::NotInitialized});
     }
-    const auto acquired = acquireTx();
-    if (acquired != HAL_OK)
-    {
-        return acquired;
-    }
+    const auto access = acquireTx();
+    if (access.recovery_status != HAL_OK)
+        return std::unexpected(TxError{TxStep::Recover, access.recovery_status});
+    if (!access.acquired) return TxState::Busy;
+
     if (!host_protocol::EncodeFeedback(voltage, torque, TxSequence_, TxBuffer_))
     {
         TxBusy_.store(false, std::memory_order_release);
-        return HAL_ERROR;
+        return std::unexpected(TxError{TxStep::EncodeFeedback});
     }
     const auto status = HAL_UART_Transmit_DMA(huart(), TxBuffer_.data(), TxBuffer_.size());
     if (status == HAL_OK)
     {
         ++TxSequence_;
+        return TxState::Submitted;
     }
-    else
-    {
-        TxBusy_.store(false, std::memory_order_release);
-    }
-    return status;
+    TxBusy_.store(false, std::memory_order_release);
+    if (status == HAL_BUSY) return TxState::Busy;
+    return std::unexpected(TxError{TxStep::Submit, status});
 }
 
 const std::array<uint8_t, 1>& HostCommunication::header() const

@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 
 namespace Torque
 {
@@ -36,6 +37,12 @@ public:
         LockFailed,
     };
 
+    struct SaveError
+    {
+        Status status;
+        bool relock_failed;
+    };
+
     ParameterStorage(std::uintptr_t region_start, std::size_t region_size) :
         region_start_(region_start), region_size_(region_size)
     {
@@ -44,7 +51,8 @@ public:
     // Failure leaves the caller's parameters unchanged. Never supplies guessed defaults.
     Status load(Parameters& parameters) const;
     // Writes only the inactive page, commits last, verifies, then relocks Flash.
-    Status save(const Parameters& parameters, bool output_stopped);
+    // If relocking also fails, status retains the primary failure.
+    [[nodiscard]] std::expected<void, SaveError> save(const Parameters& parameters, bool output_stopped);
 
 private:
     bool checkLayout() const;
