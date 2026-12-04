@@ -242,7 +242,7 @@ namespace {
             ((cleanup.power_down_ads != ADS1220::Status::Ok) << 7U));
     }
 
-    [[noreturn]] void reportBootFault() {
+    void reportBootFault() {
         const auto& failure = boot_diagnostics.failure;
         host_protocol::Frame frame;
         host_protocol::encodeBootFault(failure.step, static_cast<std::uint8_t>(failure.uart_step),
@@ -255,20 +255,20 @@ namespace {
             boot_diagnostics.report_status = HAL_UART_Transmit(&huart3, frame.data(), frame.size(), 20U);
             // Repeat for an operator who connects after the failure. Never spin if delay fails.
             if (osDelay(interval) != osOK) {
-                osThreadExit();
+                return;
             }
         }
     }
 }
 
-extern "C" void Init(void*) {
+void runAppStartup() {
     // Single boot pass. Keep the loaded parameters off the small Init task stack.
     static constinit BootProgress progress;
     if (const auto outcome = startApplication(progress); !outcome) {
         boot_diagnostics.failure = outcome.error();
         rollback(progress);
         reportBootFault();
+        return;
     }
     runtime.releaseTasks();
-    osThreadExit();
 }

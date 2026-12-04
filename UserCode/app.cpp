@@ -17,6 +17,11 @@ namespace {
     };
 }
 
+extern "C" void Init(void*) {
+    runAppStartup();
+    osThreadExit();
+}
+
 AppRuntime::AppRuntime(SPI_HandleTypeDef& spi, UART_HandleTypeDef& uart,
     std::uintptr_t parameter_start, std::size_t parameter_size)
     : sensor_(&spi, SensorConfig),

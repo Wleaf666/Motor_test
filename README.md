@@ -18,8 +18,8 @@
 | --- | --- |
 | `Motor_test.ioc` | CubeMX 外设、时钟、DMA、中断及 RTOS 配置 |
 | `Core/` | CubeMX 生成的初始化、IRQ 分发和 HAL/RTOS 配置 |
-| `UserCode/app.cpp`、`app.hpp` | 持有 ADC DMA 缓冲、ADS1220、滤波器、UART 和存储对象；编排采样与发送任务 |
-| `UserCode/startup.cpp` | FreeRTOS `Init`、启动顺序、回滚、诊断和定时器回调接线 |
+| `UserCode/app.cpp`、`app.hpp` | FreeRTOS `Init` 入口、运行期对象、采样与发送任务 |
+| `UserCode/startup.cpp` | 启动顺序、回滚、诊断和定时器回调接线 |
 | `UserCode/control.cpp` | 持有 PID 和控制状态，运行电压内环与扭矩外环，处理控制命令 |
 | `UserCode/tasks.cpp` | 直接提供业务任务的静态栈和控制块；创建任务并传入运行期上下文 |
 | `UserCode/ADS1220/` | 外部 ADC 驱动及使用案例 |
@@ -81,7 +81,7 @@ ADS1220 当前使用 AIN0-AIN1 差分输入、128 倍增益、正常模式 20 SP
 
 ## 运行流程
 
-启动由 FreeRTOS 的 `Init` 任务组织：
+FreeRTOS 调用 `app.cpp` 中的 `Init`，由它调用 `startup.cpp` 的启动流程并在返回时退出线程：
 
 1. 使用有静态生命周期的对象读取已保存参数；没有有效记录时使用默认值，参数区布局非法则终止启动。构造对象只绑定依赖，不启动外设。
 2. 初始化 ADS1220，执行内部短接偏移校准；启动板载 ADC 校准及循环 DMA。

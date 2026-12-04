@@ -48,3 +48,7 @@ private:
     static_assert(std::atomic<bool>::is_always_lock_free);
     std::atomic<bool> tasks_ready_{false};
 };
+
+// Orchestrate startup; returns after successful startup or if fault reporting cannot sleep.
+void runAppStartup();
+extern "C" void Init(void*);
