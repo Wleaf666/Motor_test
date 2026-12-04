@@ -6,6 +6,7 @@
 
 #include "ADS1220.hpp"
 
+#include <array>
 #include <cmath>
 
 // 完整配置构造方式同样只保存参数，不在构造函数中访问尚未就绪的硬件。
@@ -142,7 +143,7 @@ ADS1220::Status ADS1220::Update()
     }
     if (!Converting_)
     {
-        return LastStatus_ = Status::NotReady;
+        return LastStatus_ = Status::NotConverting;
     }
 
     // 尚未经过完整保守周期时立即返回；不等待、不访问 SPI、不修改测量缓存。
@@ -157,8 +158,8 @@ ADS1220::Status ADS1220::Update()
         return LastStatus_;
     }
 
-    uint8_t data[3] = {};
-    LastStatus_ = ReadData(data, 3);
+    std::array<uint8_t, ConversionByteCount_> data{};
+    LastStatus_ = FromHalStatus(HAL_SPI_Receive(hspi_, data.data(), data.size(), 100));
     if (LastStatus_ != Status::Ok)
     {
         return LastStatus_;
@@ -326,34 +327,24 @@ ADS1220::Status ADS1220::SetVref(float Vref)
     return Configure(config);
 }
 
-ADS1220::Status ADS1220::SendData(uint8_t* pData, uint8_t size)
-{
-    return FromHalStatus(HAL_SPI_Transmit(hspi_, pData, size, 10));
-}
-
-ADS1220::Status ADS1220::ReadData(uint8_t* pData, uint8_t size)
-{
-    return FromHalStatus(HAL_SPI_Receive(hspi_, pData, size, 100));
-}
-
 ADS1220::Status ADS1220::SendCommand(Cmd cmd)
 {
-    uint8_t command = static_cast<uint8_t>(cmd);
+    const uint8_t command = static_cast<uint8_t>(cmd);
     return FromHalStatus(HAL_SPI_Transmit(hspi_, &command, 1, 100));
 }
 
-ADS1220::Status ADS1220::WriteRegisters(const uint8_t registers[4])
+ADS1220::Status ADS1220::WriteRegisters(std::span<const uint8_t, RegisterCount_> registers)
 {
     // WREG 命令低两位 nn = 3，表示从寄存器 0 起连续写入 nn + 1 = 4 个字节。
     // 默认一次写入四个寄存器
 
-    uint8_t message[5] = {
+    const std::array<uint8_t, RegisterCount_ + 1> message = {
         static_cast<uint8_t>(Cmd::WREG), registers[0], registers[1], registers[2], registers[3],
     };
-    return SendData(message, 5);
+    return FromHalStatus(HAL_SPI_Transmit(hspi_, message.data(), message.size(), 10));
 }
 
-ADS1220::Status ADS1220::ReadRegisters(uint8_t registers[4])
+ADS1220::Status ADS1220::ReadRegisters(std::span<uint8_t, RegisterCount_> registers)
 {
     // RREG 命令低两位 nn = 3，表示从寄存器 0 起连续读出全部四个配置字节。
     // 默认一次读取四个配置寄存器
@@ -363,14 +354,14 @@ ADS1220::Status ADS1220::ReadRegisters(uint8_t registers[4])
     {
         return status;
     }
-    return ReadData(registers, 4);
+    return FromHalStatus(HAL_SPI_Receive(hspi_, registers.data(), registers.size(), 100));
 }
 
 ADS1220::Status ADS1220::ApplyConfig()
 {
     // expected 是 Config_ 的唯一寄存器表示；业务层不会接触这些原始字节。
 
-    uint8_t expected[4] = {};
+    std::array<uint8_t, RegisterCount_> expected{};
     BuildRegisters(expected);
 
     Status status = WriteRegisters(expected);
@@ -379,8 +370,8 @@ ADS1220::Status ADS1220::ApplyConfig()
         return status;
     }
 
-    uint8_t actual[4] = {};
-    status            = ReadRegisters(actual);
+    std::array<uint8_t, RegisterCount_> actual{};
+    status = ReadRegisters(actual);
     if (status != Status::Ok)
     {
         return status;
@@ -388,12 +379,9 @@ ADS1220::Status ADS1220::ApplyConfig()
 
     // 逐字节读回校验能够发现 SPI 链路异常或芯片未接受配置。
 
-    for (uint8_t index = 0; index < 4; ++index)
+    if (actual != expected)
     {
-        if (actual[index] != expected[index])
-        {
-            return Status::ConfigurationMismatch;
-        }
+        return Status::ConfigurationMismatch;
     }
 
     status = SendCommand(Cmd::START);
@@ -468,7 +456,7 @@ ADS1220::Status ADS1220::FromHalStatus(HAL_StatusTypeDef status) const
     }
 }
 
-void ADS1220::BuildRegisters(uint8_t registers[4]) const
+void ADS1220::BuildRegisters(std::span<uint8_t, RegisterCount_> registers) const
 {
     // 配置寄存器 0：MUX[7:4]、GAIN[3:1]、PGA_BYPASS[0]。
 
@@ -497,7 +485,7 @@ void ADS1220::BuildRegisters(uint8_t registers[4]) const
                    static_cast<uint8_t>(Config_.dout_drdy_enabled ? 0x02U : 0x00U);
 }
 
-void ADS1220::DecodeValue(const uint8_t data[3])
+void ADS1220::DecodeValue(std::span<const uint8_t, ConversionByteCount_> data)
 {
     // ADS1220 按 MSB 优先输出三个字节，先拼成无符号 24 位值以避免有符号左移问题。
 

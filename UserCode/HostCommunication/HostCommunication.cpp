@@ -1,62 +1,85 @@
 #include "HostCommunication.hpp"
 
-HostCommunication* HostCommunication::Instance_ = nullptr;
+#include <cstring>
+
+std::atomic<HostCommunication*> HostCommunication::Instance_{nullptr};
 
 HostCommunication::HostCommunication(UART_HandleTypeDef* huart, float max_voltage) :
     Receiver(huart, RxBuffer_), MaxVoltage_(max_voltage)
 {
 }
 
-bool HostCommunication::Init()
+std::expected<void, HostCommunication::InitError> HostCommunication::Init()
 {
-    if (Initialized_ || (Instance_ != nullptr && Instance_ != this) || !CheckConfig())
+    if (Initialized_ || Instance_.load(std::memory_order_acquire) != nullptr)
     {
-        return false;
+        return std::unexpected(InitError{InitStep::AlreadyActive});
+    }
+    if (!CheckConfig())
+    {
+        return std::unexpected(InitError{InitStep::CheckConfig});
+    }
+    if (auto registered = RegisterCallbacks(); !registered)
+    {
+        return registered;
     }
 
-    Instance_ = this;
-    if (!RegisterCallbacks() || !startReceive())
+    Instance_.store(this, std::memory_order_release);
+    if (!startReceive())
     {
-        HAL_UART_AbortReceive(huart());
-        Instance_ = nullptr;
-        return false;
+        // UartRxSync exposes a boolean, not the HAL status of its IT receive call.
+        return std::unexpected(InitError{InitStep::StartReceive, HAL_OK, abortStartupReceive()});
     }
     Initialized_ = true;
-    return true;
+    return {};
 }
 
-bool HostCommunication::TakeCommand(host_protocol::Command& command)
+HAL_StatusTypeDef HostCommunication::abortStartupReceive()
 {
-    if (HasPendingResponse())
-    {
-        return false;
-    }
-    const uint32_t read = CommandRead_.load(std::memory_order_relaxed);
-    if (read == CommandWrite_.load(std::memory_order_acquire))
-    {
-        return false;
-    }
-    command = Commands_[read % CommandCapacity];
-    CommandRead_.store(read + 1U, std::memory_order_release);
-    return true;
+    // Detach first: an interrupt must not restart receive during or after the abort.
+    Instance_.store(nullptr, std::memory_order_release);
+    Initialized_ = false;
+    return HAL_UART_AbortReceive(huart());
 }
 
-bool HostCommunication::PublishResponse(const host_protocol::Response& response)
+std::optional<host_protocol::Command> HostCommunication::takeCommand()
 {
-    if (HasPendingResponse() || !host_protocol::EncodeResponse(response, PendingResponse_))
+    if (hasPendingResponse())
     {
-        return false;
+        return std::nullopt;
     }
-    ResponsePending_.store(true, std::memory_order_release);
-    return true;
+    const uint32_t read = command_read_.load(std::memory_order_relaxed);
+    if (read == command_write_.load(std::memory_order_acquire))
+    {
+        return std::nullopt;
+    }
+    // Copy before releasing the slot to the interrupt producer.
+    std::optional<host_protocol::Command> command{commands_[read % CommandCapacity]};
+    command_read_.store(read + 1U, std::memory_order_release);
+    return command;
 }
 
-bool HostCommunication::HasPendingResponse() const
+std::expected<void, HostCommunication::PublishError>
+HostCommunication::publishResponse(const host_protocol::Response& response)
 {
-    return ResponsePending_.load(std::memory_order_acquire);
+    if (hasPendingResponse())
+    {
+        return std::unexpected(PublishError::ResponsePending);
+    }
+    if (!host_protocol::encodeResponse(response, pending_response_))
+    {
+        return std::unexpected(PublishError::InvalidValue);
+    }
+    response_pending_.store(true, std::memory_order_release);
+    return {};
 }
 
-HAL_StatusTypeDef HostCommunication::AcquireTx()
+bool HostCommunication::hasPendingResponse() const
+{
+    return response_pending_.load(std::memory_order_acquire);
+}
+
+HostCommunication::TxAccess HostCommunication::acquireTx()
 {
     if (TxBusy_.load(std::memory_order_acquire))
     {
@@ -66,77 +89,74 @@ HAL_StatusTypeDef HostCommunication::AcquireTx()
         if (__HAL_DMA_GET_COUNTER(uart->hdmatx) != 0U ||
             __HAL_UART_GET_FLAG(uart, UART_FLAG_TC) == RESET)
         {
-            return HAL_BUSY;
+            return {};
         }
         // Quiesce old DMA/TC interrupts and restore HAL state before starting another frame.
         // No timeout, busy-wait, reinitialization or application-side register writes.
         const auto status = HAL_UART_AbortTransmit(uart);
         if (status != HAL_OK)
         {
-            return status;
+            return {false, status};
         }
         TxBusy_.store(false, std::memory_order_release);
     }
 
     bool expected = false;
-    return TxBusy_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)
-        ? HAL_OK : HAL_BUSY;
+    return {TxBusy_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)};
 }
 
-HAL_StatusTypeDef HostCommunication::SendPendingResponse()
+HostCommunication::TxResult HostCommunication::sendPendingResponse()
 {
     if (!Initialized_)
     {
-        return HAL_ERROR;
+        return std::unexpected(TxError{TxStep::NotInitialized});
     }
-    if (!HasPendingResponse())
+    if (!hasPendingResponse())
     {
-        return HAL_OK;
+        return TxState::Idle;
     }
-    const auto acquired = AcquireTx();
-    if (acquired != HAL_OK)
-    {
-        return acquired;
-    }
-    TxBuffer_ = PendingResponse_;
+    const auto access = acquireTx();
+    if (access.recovery_status != HAL_OK)
+        return std::unexpected(TxError{TxStep::Recover, access.recovery_status});
+    if (!access.acquired) return TxState::Busy;
+
+    TxBuffer_ = pending_response_;
     const auto status = HAL_UART_Transmit_DMA(huart(), TxBuffer_.data(), TxBuffer_.size());
     if (status == HAL_OK)
     {
-        ResponsePending_.store(false, std::memory_order_release);
+        response_pending_.store(false, std::memory_order_release);
+        return TxState::Submitted;
     }
-    else
-    {
-        TxBusy_.store(false, std::memory_order_release);
-    }
-    return status;
+    TxBusy_.store(false, std::memory_order_release);
+    if (status == HAL_BUSY) return TxState::Busy;
+    return std::unexpected(TxError{TxStep::Submit, status});
 }
 
-HAL_StatusTypeDef HostCommunication::SendFeedback(float voltage, float torque)
+HostCommunication::TxResult HostCommunication::SendFeedback(float voltage, float torque)
 {
     if (!Initialized_)
     {
-        return HAL_ERROR;
+        return std::unexpected(TxError{TxStep::NotInitialized});
     }
-    const auto acquired = AcquireTx();
-    if (acquired != HAL_OK)
-    {
-        return acquired;
-    }
+    const auto access = acquireTx();
+    if (access.recovery_status != HAL_OK)
+        return std::unexpected(TxError{TxStep::Recover, access.recovery_status});
+    if (!access.acquired) return TxState::Busy;
+
     if (!host_protocol::EncodeFeedback(voltage, torque, TxSequence_, TxBuffer_))
     {
         TxBusy_.store(false, std::memory_order_release);
-        return HAL_ERROR;
+        return std::unexpected(TxError{TxStep::EncodeFeedback});
     }
     const auto status = HAL_UART_Transmit_DMA(huart(), TxBuffer_.data(), TxBuffer_.size());
     if (status == HAL_OK)
     {
         ++TxSequence_;
+        return TxState::Submitted;
     }
-    else
-    {
-        TxBusy_.store(false, std::memory_order_release);
-    }
-    return status;
+    TxBusy_.store(false, std::memory_order_release);
+    if (status == HAL_BUSY) return TxState::Busy;
+    return std::unexpected(TxError{TxStep::Submit, status});
 }
 
 const std::array<uint8_t, 1>& HostCommunication::header() const
@@ -150,20 +170,19 @@ bool HostCommunication::decode(const uint8_t* data)
     // DMA 已开始接下一帧，先复制到固定大小栈快照，禁止保存 DMA 数据指针。
     host_protocol::Frame frame;
     std::memcpy(frame.data(), data, frame.size());
-    host_protocol::Command command;
-    if (!host_protocol::DecodeCommand(frame, command) ||
-        (command.type == host_protocol::CommandType::SetVoltage &&
-         (!std::isfinite(command.value) || command.value < 0.0f || command.value > MaxVoltage_)))
+    const auto command = host_protocol::decodeCommand(frame);
+    if (!command || (command->type == host_protocol::CommandType::SetVoltage &&
+        (!std::isfinite(command->value) || command->value < 0.0f || command->value > MaxVoltage_)))
     {
         return false;
     }
-    const uint32_t write = CommandWrite_.load(std::memory_order_relaxed);
-    if (write - CommandRead_.load(std::memory_order_acquire) == CommandCapacity)
+    const uint32_t write = command_write_.load(std::memory_order_relaxed);
+    if (write - command_read_.load(std::memory_order_acquire) == CommandCapacity)
     {
         return false; // Preserve all eight older commands; drop the incoming frame.
     }
-    Commands_[write % CommandCapacity] = command;
-    CommandWrite_.store(write + 1U, std::memory_order_release);
+    commands_[write % CommandCapacity] = *command;
+    command_write_.store(write + 1U, std::memory_order_release);
     return true;
 }
 
@@ -200,17 +219,31 @@ bool HostCommunication::CheckConfig() const
            rx.PeriphInc == DMA_PINC_DISABLE && tx.PeriphInc == DMA_PINC_DISABLE;
 }
 
-bool HostCommunication::RegisterCallbacks()
+std::expected<void, HostCommunication::InitError> HostCommunication::RegisterCallbacks()
 {
     auto* uart = huart();
-    return HAL_UART_RegisterCallback(uart, HAL_UART_RX_COMPLETE_CB_ID, RxCompleteCallback) == HAL_OK &&
-           HAL_UART_RegisterCallback(uart, HAL_UART_TX_COMPLETE_CB_ID, TxCompleteCallback) == HAL_OK &&
-           HAL_UART_RegisterCallback(uart, HAL_UART_ERROR_CB_ID, UartErrorCallback) == HAL_OK;
+    if (const auto status = HAL_UART_RegisterCallback(uart, HAL_UART_RX_COMPLETE_CB_ID, RxCompleteCallback);
+        status != HAL_OK)
+    {
+        return std::unexpected(InitError{InitStep::RegisterRx, status});
+    }
+    if (const auto status = HAL_UART_RegisterCallback(uart, HAL_UART_TX_COMPLETE_CB_ID, TxCompleteCallback);
+        status != HAL_OK)
+    {
+        return std::unexpected(InitError{InitStep::RegisterTx, status});
+    }
+    if (const auto status = HAL_UART_RegisterCallback(uart, HAL_UART_ERROR_CB_ID, UartErrorCallback);
+        status != HAL_OK)
+    {
+        return std::unexpected(InitError{InitStep::RegisterError, status});
+    }
+    return {};
 }
 
 HostCommunication* HostCommunication::FromHandle(UART_HandleTypeDef* uart)
 {
-    return Instance_ != nullptr && Instance_->huart() == uart ? Instance_ : nullptr;
+    auto* host = Instance_.load(std::memory_order_acquire);
+    return host != nullptr && host->huart() == uart ? host : nullptr;
 }
 
 void HostCommunication::RxCompleteCallback(UART_HandleTypeDef* uart)
