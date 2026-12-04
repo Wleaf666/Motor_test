@@ -12,24 +12,7 @@ extern "C" std::uint8_t __torque_parameters_start[];
 extern "C" std::uint8_t __torque_parameters_size[];
 
 namespace {
-    enum class BootStep : std::uint8_t {
-        None,
-        LoadParameters,
-        InitializeAds,
-        CalibrateAdc,
-        StartAdcDma,
-        BiasSettlingDelay,
-        BiasSampleDelay,
-        BiasSample,
-        InitializeHost,
-        ConfigureFilter,
-        RegisterTim2,
-        RegisterTim3,
-        StartTim2,
-        StartTim3,
-        CreateTorqueTask,
-        CreateHostTask,
-    };
+    using host_protocol::BootStep;
 
     struct BootFailure {
         BootStep step = BootStep::None;
@@ -55,6 +38,7 @@ namespace {
     struct BootDiagnostics {
         BootFailure failure;
         BootCleanup cleanup;
+        HAL_StatusTypeDef report_status = HAL_OK;
     };
 
     struct BootProgress {
@@ -245,6 +229,36 @@ namespace {
             cleanup.power_down_ads = runtime.sensor().PowerDown();
         }
     }
+
+    std::uint8_t cleanupMask(const BootCleanup& cleanup) {
+        return static_cast<std::uint8_t>(
+            ((cleanup.terminate_torque != osOK) << 0U) |
+            ((cleanup.stop_tim3 != HAL_OK) << 1U) |
+            ((cleanup.stop_tim2 != HAL_OK) << 2U) |
+            ((cleanup.unregister_tim3 != HAL_OK) << 3U) |
+            ((cleanup.unregister_tim2 != HAL_OK) << 4U) |
+            ((cleanup.abort_uart_rx != HAL_OK) << 5U) |
+            ((cleanup.stop_adc_dma != HAL_OK) << 6U) |
+            ((cleanup.power_down_ads != ADS1220::Status::Ok) << 7U));
+    }
+
+    [[noreturn]] void reportBootFault() {
+        const auto& failure = boot_diagnostics.failure;
+        host_protocol::Frame frame;
+        host_protocol::encodeBootFault(failure.step, static_cast<std::uint8_t>(failure.uart_step),
+            cleanupMask(boot_diagnostics.cleanup), failure.status, frame);
+        const auto interval = osKernelGetTickFreq();
+
+        // CubeMX has initialized USART3. No application TX task is allowed to run, so
+        // polling TX is independent of the driver's RX state and DMA callbacks.
+        for (;;) {
+            boot_diagnostics.report_status = HAL_UART_Transmit(&huart3, frame.data(), frame.size(), 20U);
+            // Repeat for an operator who connects after the failure. Never spin if delay fails.
+            if (osDelay(interval) != osOK) {
+                osThreadExit();
+            }
+        }
+    }
 }
 
 extern "C" void Init(void*) {
@@ -253,8 +267,8 @@ extern "C" void Init(void*) {
     if (const auto outcome = startApplication(progress); !outcome) {
         boot_diagnostics.failure = outcome.error();
         rollback(progress);
-    } else {
-        runtime.releaseTasks();
+        reportBootFault();
     }
+    runtime.releaseTasks();
     osThreadExit();
 }

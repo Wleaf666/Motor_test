@@ -41,7 +41,7 @@ FIFO 是本模块的固定原子实现：已有 cpkg `libs::RingBuffer` 使用�
 | --- | --- | --- |
 | 0 | 1 | 帧头 `A5` |
 | 1 | 1 | 版本 `01` |
-| 2 | 1 | 下行命令操作码，或上行 `81` / `82` |
+| 2 | 1 | 下行命令操作码，或上行 `81` / `82` / `83` |
 | 3 | 1 | 请求序号 / 应答回显请求序号；反馈使用独立发送序号 |
 | 4 | 4 | 负载 word0 |
 | 8 | 4 | 负载 word1 |
@@ -94,6 +94,21 @@ word1 是应用返回的有限 float32 数值：
 降低 `TorqueLimit` 会把选定扭矩目标钳位到新上限；需要读取钳位后的目标时发送 `GetState`。应答标志和值来自同一应用状态快照。
 
 通常错误应答 value 为 0，不回显 NaN/Inf。`SaveParameters` 调用存储层后，value 为 `ParameterStorage::Status` 数值：`0=Ok`、`1=NotFound`、`2=InvalidLayout`、`3=InvalidParameters`、`4=OutputActive`、`5=UnlockFailed`、`6=EraseFailed`、`7=ProgramFailed`、`8=VerifyFailed`、`9=LockFailed`。存储返回非零状态时 Result 为 `StorageError`；若应用在调用前发现输出未停止，则 Result 为 `OutputActive`、value 为 0。状态标志是执行时快照，不是传感器健康保证。
+
+### 上行启动故障 `83`
+
+应用启动失败且回滚返回后，固件通过 USART3 轮询发送，约每秒重复同一帧；不要求先启动应用 RX 或 DMA，不接受控制命令。启动成功仍以 `81` 反馈表示就绪。`83` 不属于命令应答，接收端不能将其用于请求匹配；应显示故障、忽略重复提示并等待有效 `81` 重新同步。
+
+| 偏移 | 字段 |
+| --- | --- |
+| 3 | 保留为 0，不是请求序号 |
+| 4 | 失败步骤 `BootStep`，非零 |
+| 5 | UART 子步骤，其它阶段为 0 |
+| 6 | 回滚失败位图：bit0 终止采样任务、bit1 停 TIM3、bit2 停 TIM2、bit3 注销 TIM3、bit4 注销 TIM2、bit5 中止 UART RX、bit6 停 ADC DMA、bit7 ADS1220 休眠 |
+| 7 | 保留为 0 |
+| 8～11 | 原始错误码，有符号 int32 小端，不是 float32；无底层状态码的步骤填 0 |
+
+步骤 `1–9` 依次为读取参数、初始化 ADS1220、校准 ADC、启动 ADC DMA、归零等待、归零采样延时、归零读取、初始化 UART、配置滤波器；`10–15` 依次为注册 TIM2/TIM3、启动 TIM2/TIM3、创建采样/发送任务。UART 子步骤 `1–6` 依次为已初始化、检查配置、注册 RX/TX/错误回调、开启接收。示例：ADC DMA 启动返回 `HAL_BUSY`，帧为 `A5 01 83 00 04 00 00 00 02 00 00 00 EE 21`。
 
 ### 黄金帧示例
 

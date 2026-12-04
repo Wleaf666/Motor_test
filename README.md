@@ -91,6 +91,8 @@ ADS1220 当前使用 AIN0-AIN1 差分输入、128 倍增益、正常模式 20 SP
 
 启动步骤用 `result`（`std::expected` 的类型别名）报告失败。调试器可以查看 `boot_diagnostics.failure` 的步骤和原始状态码（UART 另有子步骤），以及 `boot_diagnostics.cleanup` 中独立记录的回滚错误。启动失败时不放行业务任务，并尝试回收已启动的任务、定时器、UART RX、ADC DMA 和 ADS1220；清理失败不覆盖首个故障。PWM 在启动成功并收到合法命令前不会使能。
 
+若应用初始化失败，回滚后 `Init` 用已由 CubeMX 配置的 USART3 直接发送 [`0x83` 启动故障帧](UserCode/HostCommunication/README.md#上行启动故障-83)，约每秒一次。它不依赖应用串口的接收回调、DMA 或业务任务；后连接上位机也能看到错误，故障路径不接受控制命令。最近一次发送结果可在 Ozone 查看 `boot_diagnostics.report_status`。若 USART3 未能初始化、链路本身故障，或程序还没进入 `Init`，仍需用调试器定位。
+
 内部短接校准消除 ADC 自身偏移；无载归零消除当前传感器链路的零点。**若在启动阶段施加载荷，这部分载荷也会被当作零点扣除。**
 
 | 执行位置 | 工作内容 |

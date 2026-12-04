@@ -23,7 +23,8 @@ public:
 
     enum class InitStep : uint8_t
     {
-        None, AlreadyActive, CheckConfig, RegisterRx, RegisterTx, RegisterError, StartReceive,
+        None = 0, AlreadyActive = 1, CheckConfig = 2, RegisterRx = 3,
+        RegisterTx = 4, RegisterError = 5, StartReceive = 6,
     };
     struct InitError
     {
