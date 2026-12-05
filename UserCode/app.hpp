@@ -15,15 +15,27 @@
 // configures them before releasing the tasks; control keeps its own loop state.
 class AppRuntime final {
 public:
-    AppRuntime(SPI_HandleTypeDef& spi, UART_HandleTypeDef& uart, std::uintptr_t parameter_start,
+    AppRuntime(SPI_HandleTypeDef& spi,
+        UART_HandleTypeDef& uart,
+        std::uintptr_t parameter_start,
         std::size_t parameter_size);
 
-    [[nodiscard]] ADS1220& sensor() noexcept { return sensor_; }
-    [[nodiscard]] HostCommunication& host() noexcept { return host_; }
-    [[nodiscard]] Torque::ParameterStorage& parameterStorage() noexcept { return storage_; }
-    [[nodiscard]] std::array<std::uint16_t, 2>& adcSamples() noexcept { return adc_samples_; }
+    [[nodiscard]] ADS1220& sensor() noexcept {
+        return sensor_;
+    }
+    [[nodiscard]] HostCommunication& host() noexcept {
+        return host_;
+    }
+    [[nodiscard]] Torque::ParameterStorage& parameterStorage() noexcept {
+        return storage_;
+    }
+    [[nodiscard]] std::array<std::uint16_t, 2>& adcSamples() noexcept {
+        return adc_samples_;
+    }
     [[nodiscard]] bool configureFilter(const Torque::Parameters& parameters);
-    void setTorqueBias(float bias) noexcept { torque_bias_ = bias; }
+    void setTorqueBias(float bias) noexcept {
+        torque_bias_ = bias;
+    }
     void releaseTasks() noexcept;
 
     void voltageTick();
