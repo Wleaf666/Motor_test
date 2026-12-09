@@ -162,8 +162,8 @@ cmake --build --preset Debug
 
 | 现象或需求 | 优先检查 |
 | --- | --- |
-| 调整电压范围、分压或 PID | `app.cpp` 的 `MAX_VOUT`、`Rtop/Rbottom`、`Vref`、`V_cfg`；同步核对上位机允许范围 |
-| 扭矩比例或零点异常 | `Vrange`、`TorqueRange`、ADS1220 增益与参考电压；启动时是否有载荷 |
+| 调整电压范围、分压或 PID | `control/MotorControl.hpp` 的 `MaxVoltage`；`control/MotorControl.cpp` 的电压 PID 增益、`PwmCountMax` 与扭矩前馈比例；`app.cpp` 的 `DividerTop/DividerBottom`、`AdcReference`；同步核对上位机允许范围 |
+| 扭矩比例或零点异常 | `torque/TorqueSensor.cpp` 的 `TorqueVoltageRange`、`TorqueRange`，`app.cpp` 的 `SensorConfig`、ADS1220 增益与参考电压；启动时是否有载荷 |
 | 上位机收不到数据 | USART3 引脚、电平、115200 8N1、校准是否结束、UART/DMA IRQ 和回调注册开关 |
 | 控制命令无效 | CRC、帧类型、保留字段及 0～18 V 范围；坏帧会被丢弃，不修改目标 |
 | 反馈值长时间不变 | 查看 `update()`/HAL 状态和真实采样链路；应答提供 `feedback_valid`，但不携带数据龄期，不能据此替代传感器健康诊断 |
