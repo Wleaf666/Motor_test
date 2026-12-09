@@ -7,6 +7,7 @@
 #include "parameters/ParameterStorage.hpp"
 #include "parameters/Tuning.hpp"
 #include "torque/TorqueSensor.hpp"
+#include "voltage/VoltageSensor.hpp"
 
 #include "FreeRTOS.h"
 #include "adc.h"
@@ -27,11 +28,6 @@ extern "C" std::uint8_t __torque_parameters_size[];
 
 namespace {
     using host_protocol::BootStep;
-
-    constexpr float AdcReference = 3.3f;
-    constexpr float AdcMax = 4095.0f;
-    constexpr int DividerTop = 82;
-    constexpr int DividerBottom = 10;
 
     constexpr ADS1220::Config SensorConfig{
         .data_rate = ADS1220::DataRate::Normal20,
@@ -145,24 +141,25 @@ namespace {
     }
 
     // -------------------------------------------------------------------------
-    // On-board ADC module
+    // Output voltage module
     // -------------------------------------------------------------------------
-    alignas(std::uint32_t) std::array<std::uint16_t, 2> adc_samples{};
+    // ADC2 scan: rank 1 PB2 auxiliary, rank 2 PB15 output divider 82 k / 10 k.
+    VoltageSensor voltage_sensor{&hadc2,
+        {
+            .reference = 3.3f,
+            .divider_top = 82.0f,
+            .divider_bottom = 10.0f,
+        }};
 
     [[nodiscard]] result<> initAdc() {
-        if (const auto status = HAL_ADCEx_Calibration_Start(&hadc2, ADC_SINGLE_ENDED);
-            status != HAL_OK) {
+        if (const auto status = voltage_sensor.calibrate(); status != HAL_OK) {
             return std::unexpected(
                 BootFailure{BootStep::CalibrateAdc, static_cast<std::int32_t>(status)});
         }
-        // STM32G4 can start conversion even when HAL_DMA_Start_IT fails, so register the
-        // stop before attempting the start.
-        startup_cleanup.push(
-            [] { boot_diagnostics.cleanup.stop_adc_dma = HAL_ADC_Stop_DMA(&hadc2); });
-        if (const auto status = HAL_ADC_Start_DMA(&hadc2,
-                reinterpret_cast<std::uint32_t*>(adc_samples.data()),
-                adc_samples.size());
-            status != HAL_OK) {
+        // STM32G4 can start conversion even when the DMA start fails, so register the stop
+        // before attempting the start.
+        startup_cleanup.push([] { boot_diagnostics.cleanup.stop_adc_dma = voltage_sensor.stop(); });
+        if (const auto status = voltage_sensor.start(); status != HAL_OK) {
             return std::unexpected(
                 BootFailure{BootStep::StartAdcDma, static_cast<std::int32_t>(status)});
         }
@@ -196,8 +193,7 @@ namespace {
 
     // TIM2 更新中断回调（10 kHz，72 MHz / 36 / 200）：电压内环控制。
     void tim2VoltageCallback(TIM_HandleTypeDef*) {
-        const float adc_voltage = adc_samples[1] / AdcMax * AdcReference;
-        motor_control.voltageTick(adc_voltage * (DividerBottom + DividerTop) / DividerBottom);
+        motor_control.voltageTick(voltage_sensor.outputVoltage());
     }
 
     // TIM3 更新中断回调（100 Hz，72 MHz / 360 / 2000）：扭矩外环控制。
@@ -307,7 +303,7 @@ namespace {
                 app_diagnostics.last_publish_error = published.error();
             }
         }
-        app_diagnostics.auxiliary_voltage = adc_samples[0] / AdcMax * AdcReference;
+        app_diagnostics.auxiliary_voltage = voltage_sensor.auxiliaryVoltage();
 
         // SPI, conversion and filter faults stop the torque loop; manual voltage is unaffected.
         if (const auto sample = torque_sensor.poll(); !sample) {
