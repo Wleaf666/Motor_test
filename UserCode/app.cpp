@@ -4,6 +4,7 @@
 #include "HostCommunication/HostCommunication.hpp"
 #include "control/MotorControl.hpp"
 #include "parameters/ParameterStorage.hpp"
+#include "parameters/Tuning.hpp"
 #include "torque/TorqueSensor.hpp"
 
 #include "FreeRTOS.h"
@@ -68,10 +69,6 @@ namespace {
         float auxiliary_voltage = 5.0f;
         std::optional<HostCommunication::PublishError> last_publish_error;
         std::optional<HostCommunication::TxError> last_tx_error;
-        Torque::ParameterStorage::SaveError last_storage_error{
-            Torque::ParameterStorage::Status::Ok,
-            false,
-        };
     };
 } // namespace
 
@@ -82,25 +79,6 @@ extern "C" {
 }
 
 namespace {
-    // -------------------------------------------------------------------------
-    // Parameters module
-    // -------------------------------------------------------------------------
-    Torque::ParameterStorage storage{
-        reinterpret_cast<std::uintptr_t>(__torque_parameters_start),
-        reinterpret_cast<std::uintptr_t>(__torque_parameters_size),
-    };
-    constinit Torque::Parameters boot_parameters{};
-
-    [[nodiscard]] result<> initParameters() {
-        if (const auto status = storage.load(boot_parameters);
-            status != Torque::ParameterStorage::Status::Ok &&
-            status != Torque::ParameterStorage::Status::NotFound) {
-            return std::unexpected(
-                BootFailure{BootStep::LoadParameters, static_cast<std::int32_t>(status)});
-        }
-        return {};
-    }
-
     // -------------------------------------------------------------------------
     // Torque sensor module
     // -------------------------------------------------------------------------
@@ -221,10 +199,26 @@ namespace {
         motor_control.torqueTick();
     }
 
+    // -------------------------------------------------------------------------
+    // Parameters module
+    // -------------------------------------------------------------------------
+    // Linker-reserved last two Flash pages; the storage verifies the layout itself.
+    Torque::ParameterStorage storage{
+        reinterpret_cast<std::uintptr_t>(__torque_parameters_start),
+        reinterpret_cast<std::uintptr_t>(__torque_parameters_size),
+    };
+    Torque::Tuning tuning{storage, motor_control, torque_sensor};
+
+    [[nodiscard]] result<> initParameters() {
+        if (const auto loaded = tuning.load(); !loaded) {
+            return std::unexpected(
+                BootFailure{BootStep::LoadParameters, static_cast<std::int32_t>(loaded.error())});
+        }
+        return {};
+    }
+
     [[nodiscard]] result<> initControl() {
-        motor_control.configure(boot_parameters);
-        if (!torque_sensor.configureFilter(
-                boot_parameters.process_noise, boot_parameters.measurement_noise)) {
+        if (const auto configured = tuning.configure(); !configured) {
             return std::unexpected(BootFailure{BootStep::ConfigureFilter});
         }
         return {};
@@ -378,34 +372,28 @@ namespace {
         } else if (command.type == Type::GetState) {
             response.value = motor_control.torqueTarget();
         } else if (command.type == Type::SaveParameters) {
-            if (!motor_control.isOutputStopped()) {
-                response.result = Result::OutputActive;
-            } else if (const auto saved = storage.save(motor_control.parameters(), true);
-                       !saved) {
-                app_diagnostics.last_storage_error = saved.error();
-                response.value = static_cast<float>(saved.error().status);
-                response.result = Result::StorageError;
+            if (const auto saved = tuning.save(); !saved) {
+                if (const auto* storage_error =
+                        std::get_if<Torque::ParameterStorage::SaveError>(&saved.error())) {
+                    response.value = static_cast<float>(storage_error->status);
+                    response.result = Result::StorageError;
+                } else {
+                    response.result = Result::OutputActive;
+                }
             }
         } else if (command.type == Type::GetParameter || command.type == Type::SetParameter) {
             const auto member = parameterMember(command.argument);
             if (!member) {
                 response.result = Result::InvalidValue;
             } else if (command.type == Type::GetParameter) {
-                response.value = motor_control.parameters().*(*member);
+                response.value = tuning.current().*(*member);
             } else {
-                const auto& current = motor_control.parameters();
-                auto next = current;
+                auto next = tuning.current();
                 next.*(*member) = command.value;
-                const bool noise_changed = next.process_noise != current.process_noise ||
-                                           next.measurement_noise != current.measurement_noise;
-                if (!Torque::isValid(next) ||
-                    (noise_changed &&
-                        !torque_sensor.configureFilter(
-                            next.process_noise, next.measurement_noise))) {
-                    response.result = Result::InvalidValue;
-                } else {
-                    motor_control.applyParameters(next);
+                if (tuning.apply(next)) {
                     response.value = command.value;
+                } else {
+                    response.result = Result::InvalidValue;
                 }
             }
         } else {

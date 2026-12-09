@@ -42,19 +42,15 @@ void MotorControl::configure(const Torque::Parameters& parameters) {
         .abs_output_max = PwmCountMax,
     });
     torque_pid_.setConfig(torqueConfig(parameters));
-    parameters_ = parameters;
+    torque_limit_ = parameters.torque_limit;
 }
 
 void MotorControl::applyParameters(const Torque::Parameters& parameters) {
-    parameters_ = parameters;
+    torque_limit_ = parameters.torque_limit;
     const ISRGuard guard;
     torque_pid_.setConfig(torqueConfig(parameters));
     torque_pid_.reset();
     torque_target_ = std::min(torque_target_, parameters.torque_limit);
-}
-
-const Torque::Parameters& MotorControl::parameters() const {
-    return parameters_;
 }
 
 void MotorControl::setCompare(std::uint32_t value) {
@@ -113,7 +109,7 @@ MotorControl::result<> MotorControl::setVoltage(float voltage) {
 }
 
 MotorControl::result<> MotorControl::setTorqueTarget(float torque) {
-    if (!std::isfinite(torque) || torque < 0.0f || torque > parameters_.torque_limit) {
+    if (!std::isfinite(torque) || torque < 0.0f || torque > torque_limit_) {
         return std::unexpected(Error::InvalidValue);
     }
     const ISRGuard guard;

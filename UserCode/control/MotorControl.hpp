@@ -44,11 +44,11 @@ public:
     MotorControl(const MotorControl&) = delete;
     MotorControl& operator=(const MotorControl&) = delete;
 
+    // Uses only the torque PID gains and torque limit; Q/R belong to the torque sensor.
     // Startup only, before the control timers start.
     void configure(const Torque::Parameters& parameters);
     // Runtime: resets the torque PID and clamps the current target to the new limit.
     void applyParameters(const Torque::Parameters& parameters);
-    [[nodiscard]] const Torque::Parameters& parameters() const;
 
     // 0 V stops the output in any mode; a non-zero voltage starts manual voltage mode.
     [[nodiscard]] result<> setVoltage(float voltage);
@@ -82,7 +82,7 @@ private:
 
     PIDMotor voltage_pid_;
     PIDMotor torque_pid_;
-    Torque::Parameters parameters_{};
+    float torque_limit_ = 0.0f; // Task-owned: validates setTorqueTarget.
 
     // Shared with the timer ISRs. Task writes to mode_, torque_target_ and feedback_valid_
     // happen with interrupts masked so TIM3 sees them together.
