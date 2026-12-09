@@ -4,7 +4,7 @@
 #include "HostCommunication/HostCommunication.hpp"
 #include "control.hpp"
 #include "parameters/ParameterStorage.hpp"
-#include "torque/FeedbackFilter.hpp"
+#include "torque/TorqueSensor.hpp"
 
 #include "FreeRTOS.h"
 #include "adc.h"
@@ -30,8 +30,6 @@ namespace {
     constexpr float AdcMax = 4095.0f;
     constexpr int DividerTop = 82;
     constexpr int DividerBottom = 10;
-    constexpr float TorqueVoltageRange = 0.0075f * 128;
-    constexpr float TorqueRange = 20.0f;
 
     constexpr ADS1220::Config SensorConfig{
         .data_rate = ADS1220::DataRate::Normal20,
@@ -70,8 +68,6 @@ namespace {
         float auxiliary_voltage = 5.0f;
         std::optional<HostCommunication::PublishError> last_publish_error;
         std::optional<HostCommunication::TxError> last_tx_error;
-        ADS1220::Status last_sensor_error = ADS1220::Status::Ok;
-        bool filter_fault = false;
         Torque::ParameterStorage::SaveError last_storage_error{
             Torque::ParameterStorage::Status::Ok,
             false,
@@ -106,49 +102,46 @@ namespace {
     }
 
     // -------------------------------------------------------------------------
-    // Torque sensor & filter module
+    // Torque sensor module
     // -------------------------------------------------------------------------
-    ADS1220 sensor{&hspi1, SensorConfig};
-    Torque::FeedbackFilter filter{};
-    float torque_bias = 0.0f;
+    Torque::TorqueSensor torque_sensor{&hspi1, SensorConfig};
     bool ads_initialized = false;
 
+    // Map the sensor's own failure stage to the stable boot-fault wire identifier.
+    [[nodiscard]] BootFailure sensorBootFailure(const Torque::TorqueSensor::Error& error) {
+        using Stage = Torque::TorqueSensor::Stage;
+        switch (error.stage) {
+            case Stage::Init:
+                return {BootStep::InitializeAds, error.status};
+            case Stage::SettleDelay:
+                return {BootStep::BiasSettlingDelay, error.status};
+            case Stage::SampleDelay:
+                return {BootStep::BiasSampleDelay, error.status};
+            case Stage::Sample:
+            case Stage::Filter:
+                break;
+        }
+        return {BootStep::BiasSample, error.status};
+    }
+
     [[nodiscard]] result<> initSensor() {
-        if (const auto status = sensor.Init(); status != ADS1220::Status::Ok) {
-            return std::unexpected(
-                BootFailure{BootStep::InitializeAds, static_cast<std::int32_t>(status)});
+        if (const auto outcome = torque_sensor.init(); !outcome) {
+            return std::unexpected(sensorBootFailure(outcome.error()));
         }
         ads_initialized = true;
         return {};
     }
 
     [[nodiscard]] result<> calibrateTorqueBias() {
-        const std::uint32_t tick_frequency = osKernelGetTickFreq();
-        const std::uint32_t sample_interval = (tick_frequency * 60U + 999U) / 1000U;
-        constexpr std::uint32_t ZeroSamples = 32;
-
-        // Preserve the one-second settle; only fresh samples contribute to the zero point.
-        if (const auto status = osDelay(tick_frequency); status != osOK) {
-            return std::unexpected(BootFailure{BootStep::BiasSettlingDelay, status});
+        if (const auto outcome = torque_sensor.calibrateZero(); !outcome) {
+            return std::unexpected(sensorBootFailure(outcome.error()));
         }
-        float zero_sum = 0.0f;
-        for (std::uint32_t index = 0; index < ZeroSamples; ++index) {
-            if (const auto status = osDelay(sample_interval); status != osOK) {
-                return std::unexpected(BootFailure{BootStep::BiasSampleDelay, status});
-            }
-            if (const auto status = sensor.Update(); status != ADS1220::Status::Ok) {
-                return std::unexpected(
-                    BootFailure{BootStep::BiasSample, static_cast<std::int32_t>(status)});
-            }
-            zero_sum += sensor.GetGainVoltage();
-        }
-        torque_bias = zero_sum / static_cast<float>(ZeroSamples);
         return {};
     }
 
     void stopSensor() {
         if (ads_initialized) {
-            boot_diagnostics.cleanup.power_down_ads = sensor.PowerDown();
+            boot_diagnostics.cleanup.power_down_ads = torque_sensor.powerDown();
         }
     }
 
@@ -228,7 +221,8 @@ namespace {
 
     [[nodiscard]] result<> initControl() {
         Control::configure(boot_parameters);
-        if (!filter.configure(boot_parameters.process_noise, boot_parameters.measurement_noise)) {
+        if (!torque_sensor.configureFilter(
+                boot_parameters.process_noise, boot_parameters.measurement_noise)) {
             return std::unexpected(BootFailure{BootStep::ConfigureFilter});
         }
         return {};
@@ -372,7 +366,8 @@ namespace {
                                            next.measurement_noise != current.measurement_noise;
                 if (!Torque::isValid(next) ||
                     (noise_changed &&
-                        !filter.configure(next.process_noise, next.measurement_noise))) {
+                        !torque_sensor.configureFilter(
+                            next.process_noise, next.measurement_noise))) {
                     response.result = Result::InvalidValue;
                 } else {
                     Control::applyParameters(next);
@@ -397,20 +392,11 @@ namespace {
         }
         app_diagnostics.auxiliary_voltage = adc_samples[0] / AdcMax * AdcReference;
 
-        const auto status = sensor.Update();
-        if (status == ADS1220::Status::Ok) {
-            const float signed_torque =
-                (sensor.GetGainVoltage() - torque_bias) / TorqueVoltageRange * TorqueRange;
-            float filtered;
-            if (filter.update(signed_torque, filtered)) {
-                Control::updateTorqueFeedback(filtered);
-            } else {
-                app_diagnostics.filter_fault = true;
-                Control::invalidateTorqueFeedback();
-            }
-        } else if (status != ADS1220::Status::NotReady) {
-            app_diagnostics.last_sensor_error = status;
+        // SPI, conversion and filter faults stop the torque loop; manual voltage is unaffected.
+        if (const auto sample = torque_sensor.poll(); !sample) {
             Control::invalidateTorqueFeedback();
+        } else if (*sample) {
+            Control::updateTorqueFeedback(**sample);
         }
     }
 

@@ -23,7 +23,7 @@
 | `UserCode/ADS1220/` | 外部 ADC 驱动及使用案例 |
 | `UserCode/HostCommunication/` | 上位机协议、CRC 校验和 UART DMA 收发 |
 | `UserCode/parameters/` | 扭矩 PID、卡尔曼 Q/R 与目标上限的双页 Flash 存储接口 |
-| `UserCode/torque/` | 复用 Math::EKF 的扭矩幅值滤波适配 |
+| `UserCode/torque/` | 扭矩测量链 `TorqueSensor`（ADS1220 读数、无载归零、扭矩换算、滤波）及复用 Math::EKF 的幅值滤波适配 |
 | `UserCode/arena.cpp` | 保留全局 `new` 的 4 KB 静态线性分配策略；当前启动和业务任务不再向它分配 |
 | `libs/result/` | 可独立复用的 C++23 `std::expected` 薄封装 |
 | `Modules/BasicComponents/` | Git 子模块，由 cpkg 管理组件依赖 |
@@ -95,7 +95,7 @@ FreeRTOS 调用 `app.cpp` 中的 `Init`，顺序执行启动流程并在返回�
 
 | 执行位置 | 工作内容 |
 | --- | --- |
-| `sampleTask`（`app.cpp`） | 消费有序命令、协调参数/滤波与 Flash 保存；读取 ADS1220，新样本换算为扭矩幅值并更新卡尔曼估计，随后延时 1 tick |
+| `sampleTask`（`app.cpp`） | 消费有序命令、协调参数/滤波与 Flash 保存；调用 `TorqueSensor::poll()` 取得新样本的滤波扭矩幅值并交给控制模块，随后延时 1 tick |
 | TIM2 → `Control::voltageTick` | 读取板载 ADC 电压；输出运行时执行电压 PID，停止时将 PWM 比较值保持为零 |
 | TIM3 → `Control::torqueTick` | 已启用且反馈有效时，调用 cpkg `PIDMotor::calc(ref, fdb, ff)`；前馈与动态电压上限按目标扭矩计算 |
 | `transmitTask`（`app.cpp`） | 每轮延时 10 tick，优先发送命令应答，没有待发应答时上传测量反馈；DMA 忙时保留应答、跳过反馈 |
@@ -108,7 +108,7 @@ ADS1220 的 `Update()` 返回 `NotReady` 时表示转换仍在进行，采样任
 
 关闭扭矩环会清空两个 PID 状态并停止 PWM；使能需要有效反馈和显式命令。原 0 V 电压命令在任意模式下均停止输出；扭矩模式下非零电压命令返回 `ModeConflict`。SPI/数值错误使扭矩环关闭，不会在反馈恢复后自行重新使能。`TorqueLimit` 仍只限制目标值；前馈换算比例目前为编译期常量，不新增串口参数或 Flash 字段。
 
-PWM 启停失败时，命令应答仍为 `HardwareError`；调试器中的 `control_diagnostics.pwm` 保留操作和原始 HAL 状态。停止失败时软件仍撤销输出许可并置零比较值，但不宣称 PWM 已物理停止，Flash 保存仍被拒绝。UART 提交的 `Busy` 是正常背压；真正的提交、恢复、发布、传感器和存储错误保留在 `app_diagnostics` 的 `last_*_error` / `filter_fault` 字段中，后续成功不覆盖最近一次故障。
+PWM 启停失败时，命令应答仍为 `HardwareError`；调试器中的 `control_diagnostics.pwm` 保留操作和原始 HAL 状态。停止失败时软件仍撤销输出许可并置零比较值，但不宣称 PWM 已物理停止，Flash 保存仍被拒绝。UART 提交的 `Busy` 是正常背压；真正的提交、恢复、发布和存储错误保留在 `app_diagnostics` 的 `last_*_error` 字段中，传感器与滤波错误保留在 `torque_sensor_diagnostics` 的 `last_sensor_error` / `filter_fault` 中，后续成功不覆盖最近一次故障。
 
 任务与 ISR 之间的独立共享浮点值采用无锁 `std::atomic<float>` 交接；目标、使能和 PID 配置通过短中断临界区与 TIM3 串行化。电压与扭矩不保证来自同一采样时刻。当前工作区无命令应答时反馈约为 100 Hz；调参期间应答优先，反馈会让位，不是硬实时周期；上报加快不提高扭矩新测量率。
 
@@ -213,7 +213,7 @@ g++ -std=c++23 -Wall -Wextra -Werror -Itests/parameters -IUserCode/parameters -I
 以下运行真实应用代码，只有 HAL 和调度是模拟。两次独立进程用于验证上电读取已保存参数，而不是只检查同一对象的缓存；测试生成的 Flash 镜像在恢复校验后删除。
 
 ```text
-g++ -std=c++23 -Wall -Wextra -Werror -fno-pie -no-pie -Wl,--defsym=__torque_parameters_start=0x0801F000,--defsym=__torque_parameters_size=4096 -Itests/torque_application -IUserCode -IUserCode/HostCommunication -Ilibs/result/include -IModules/BasicComponents/protocol/UartRxSync -IModules/BasicComponents/memory/DMABuffer -IModules/BasicComponents/services/watchdog -IModules/BasicComponents/libs/utils/crc -IModules/BasicComponents/libs/control/pid_motor -IModules/BasicComponents/libs/math/EKF -IModules/BasicComponents/libs/math/LinearAlgebra -IModules/BasicComponents/utils tests/torque_application/application.cpp UserCode/control.cpp UserCode/ADS1220/ADS1220.cpp UserCode/HostCommunication/HostCommunication.cpp UserCode/parameters/ParameterStorage.cpp Modules/BasicComponents/libs/control/pid_motor/pid_motor.cpp Modules/BasicComponents/services/watchdog/watchdog.cpp -o build/torque-application-test
+g++ -std=c++23 -Wall -Wextra -Werror -fno-pie -no-pie -Wl,--defsym=__torque_parameters_start=0x0801F000,--defsym=__torque_parameters_size=4096 -Itests/torque_application -IUserCode -IUserCode/HostCommunication -Ilibs/result/include -IModules/BasicComponents/protocol/UartRxSync -IModules/BasicComponents/memory/DMABuffer -IModules/BasicComponents/services/watchdog -IModules/BasicComponents/libs/utils/crc -IModules/BasicComponents/libs/control/pid_motor -IModules/BasicComponents/libs/math/EKF -IModules/BasicComponents/libs/math/LinearAlgebra -IModules/BasicComponents/utils tests/torque_application/application.cpp UserCode/control.cpp UserCode/torque/TorqueSensor.cpp UserCode/ADS1220/ADS1220.cpp UserCode/HostCommunication/HostCommunication.cpp UserCode/parameters/ParameterStorage.cpp Modules/BasicComponents/libs/control/pid_motor/pid_motor.cpp Modules/BasicComponents/services/watchdog/watchdog.cpp -o build/torque-application-test
 ./build/torque-application-test --runtime-errors
 ./build/torque-application-test --exercise build/torque-application.flash
 ./build/torque-application-test --restore build/torque-application.flash
