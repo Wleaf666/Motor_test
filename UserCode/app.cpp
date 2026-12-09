@@ -166,8 +166,7 @@ namespace {
         }
         // STM32G4 can start conversion even when HAL_DMA_Start_IT fails.
         adc_dma_attempted = true;
-        if (const auto status = HAL_ADC_Start_DMA(
-                &hadc2,
+        if (const auto status = HAL_ADC_Start_DMA(&hadc2,
                 reinterpret_cast<std::uint32_t*>(adc_samples.data()),
                 adc_samples.size());
             status != HAL_OK) {
@@ -216,12 +215,14 @@ namespace {
     bool tim2_started = false;
     bool tim3_started = false;
 
-    void voltageTimer(TIM_HandleTypeDef*) {
+    // TIM2 更新中断回调（10 kHz，72 MHz / 36 / 200）：电压内环控制。
+    void tim2VoltageCallback(TIM_HandleTypeDef*) {
         const float adc_voltage = adc_samples[1] / AdcMax * AdcReference;
         Control::voltageTick(adc_voltage * (DividerBottom + DividerTop) / DividerBottom);
     }
 
-    void torqueTimer(TIM_HandleTypeDef*) {
+    // TIM3 更新中断回调（100 Hz，72 MHz / 360 / 2000）：扭矩外环控制。
+    void tim3TorqueCallback(TIM_HandleTypeDef*) {
         Control::torqueTick();
     }
 
@@ -235,14 +236,14 @@ namespace {
 
     [[nodiscard]] result<> initTimers() {
         if (const auto status =
-                HAL_TIM_RegisterCallback(&htim2, HAL_TIM_PERIOD_ELAPSED_CB_ID, voltageTimer);
+                HAL_TIM_RegisterCallback(&htim2, HAL_TIM_PERIOD_ELAPSED_CB_ID, tim2VoltageCallback);
             status != HAL_OK) {
             return std::unexpected(
                 BootFailure{BootStep::RegisterTim2, static_cast<std::int32_t>(status)});
         }
         tim2_registered = true;
         if (const auto status =
-                HAL_TIM_RegisterCallback(&htim3, HAL_TIM_PERIOD_ELAPSED_CB_ID, torqueTimer);
+                HAL_TIM_RegisterCallback(&htim3, HAL_TIM_PERIOD_ELAPSED_CB_ID, tim3TorqueCallback);
             status != HAL_OK) {
             return std::unexpected(
                 BootFailure{BootStep::RegisterTim3, static_cast<std::int32_t>(status)});
@@ -368,10 +369,10 @@ namespace {
                 auto next = current;
                 next.*(*member) = command.value;
                 const bool noise_changed = next.process_noise != current.process_noise ||
-                    next.measurement_noise != current.measurement_noise;
+                                           next.measurement_noise != current.measurement_noise;
                 if (!Torque::isValid(next) ||
                     (noise_changed &&
-                     !filter.configure(next.process_noise, next.measurement_noise))) {
+                        !filter.configure(next.process_noise, next.measurement_noise))) {
                     response.result = Result::InvalidValue;
                 } else {
                     Control::applyParameters(next);
@@ -431,9 +432,10 @@ namespace {
         for (;;) {
             // At 1 kHz the sender runs every 10 ms; responses take priority over telemetry.
             osDelay(10);
-            const auto outcome = host.hasPendingResponse()
-                ? host.sendPendingResponse()
-                : host.SendFeedback(Control::voltageFeedback(), Control::torqueFeedback());
+            const auto outcome =
+                host.hasPendingResponse()
+                    ? host.sendPendingResponse()
+                    : host.SendFeedback(Control::voltageFeedback(), Control::torqueFeedback());
             if (!outcome) {
                 app_diagnostics.last_tx_error = outcome.error();
             }
@@ -473,21 +475,17 @@ namespace {
 
     std::uint8_t cleanupMask(const BootCleanup& cleanup) {
         return static_cast<std::uint8_t>(
-            ((cleanup.terminate_torque != osOK) << 0U) |
-            ((cleanup.stop_tim3 != HAL_OK) << 1U) |
-            ((cleanup.stop_tim2 != HAL_OK) << 2U) |
-            ((cleanup.unregister_tim3 != HAL_OK) << 3U) |
+            ((cleanup.terminate_torque != osOK) << 0U) | ((cleanup.stop_tim3 != HAL_OK) << 1U) |
+            ((cleanup.stop_tim2 != HAL_OK) << 2U) | ((cleanup.unregister_tim3 != HAL_OK) << 3U) |
             ((cleanup.unregister_tim2 != HAL_OK) << 4U) |
-            ((cleanup.abort_uart_rx != HAL_OK) << 5U) |
-            ((cleanup.stop_adc_dma != HAL_OK) << 6U) |
+            ((cleanup.abort_uart_rx != HAL_OK) << 5U) | ((cleanup.stop_adc_dma != HAL_OK) << 6U) |
             ((cleanup.power_down_ads != ADS1220::Status::Ok) << 7U));
     }
 
     void reportBootFault() {
         const auto& failure = boot_diagnostics.failure;
         host_protocol::Frame frame;
-        host_protocol::encodeBootFault(
-            failure.step,
+        host_protocol::encodeBootFault(failure.step,
             static_cast<std::uint8_t>(failure.uart_step),
             cleanupMask(boot_diagnostics.cleanup),
             failure.status,
@@ -510,15 +508,9 @@ namespace {
 extern "C" void Init(void*) {
     __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_1, 0U);
 
-    const bool ready =
-        tryInit(initParameters) &&
-        tryInit(initSensor) &&
-        tryInit(initAdc) &&
-        tryInit(calibrateTorqueBias) &&
-        tryInit(initHost) &&
-        tryInit(initControl) &&
-        tryInit(initTimers) &&
-        tryInit(initTasks);
+    const bool ready = tryInit(initParameters) && tryInit(initSensor) && tryInit(initAdc) &&
+                       tryInit(calibrateTorqueBias) && tryInit(initHost) && tryInit(initControl) &&
+                       tryInit(initTimers) && tryInit(initTasks);
 
     if (ready) {
         tasks_ready.store(true, std::memory_order_release);
