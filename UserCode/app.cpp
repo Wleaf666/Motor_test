@@ -2,7 +2,7 @@
 
 #include "ADS1220/ADS1220.hpp"
 #include "HostCommunication/HostCommunication.hpp"
-#include "control.hpp"
+#include "control/MotorControl.hpp"
 #include "parameters/ParameterStorage.hpp"
 #include "torque/TorqueSensor.hpp"
 
@@ -178,7 +178,7 @@ namespace {
     // -------------------------------------------------------------------------
     // Host communication module
     // -------------------------------------------------------------------------
-    HostCommunication host{&huart3, Control::MaxVoltage};
+    HostCommunication host{&huart3, MotorControl::MaxVoltage};
     bool uart_rx_started = false;
 
     [[nodiscard]] result<> initHost() {
@@ -203,6 +203,8 @@ namespace {
     // -------------------------------------------------------------------------
     // Control & timer callbacks module
     // -------------------------------------------------------------------------
+    // PWM output: TIM1 CH1 (PA8), 20 kHz carrier.
+    MotorControl motor_control{&htim1, TIM_CHANNEL_1};
     bool tim2_registered = false;
     bool tim3_registered = false;
     bool tim2_started = false;
@@ -211,16 +213,16 @@ namespace {
     // TIM2 更新中断回调（10 kHz，72 MHz / 36 / 200）：电压内环控制。
     void tim2VoltageCallback(TIM_HandleTypeDef*) {
         const float adc_voltage = adc_samples[1] / AdcMax * AdcReference;
-        Control::voltageTick(adc_voltage * (DividerBottom + DividerTop) / DividerBottom);
+        motor_control.voltageTick(adc_voltage * (DividerBottom + DividerTop) / DividerBottom);
     }
 
     // TIM3 更新中断回调（100 Hz，72 MHz / 360 / 2000）：扭矩外环控制。
     void tim3TorqueCallback(TIM_HandleTypeDef*) {
-        Control::torqueTick();
+        motor_control.torqueTick();
     }
 
     [[nodiscard]] result<> initControl() {
-        Control::configure(boot_parameters);
+        motor_control.configure(boot_parameters);
         if (!torque_sensor.configureFilter(
                 boot_parameters.process_noise, boot_parameters.measurement_noise)) {
             return std::unexpected(BootFailure{BootStep::ConfigureFilter});
@@ -331,11 +333,6 @@ namespace {
         using Type = host_protocol::CommandType;
         using Result = host_protocol::Result;
 
-        if (command.type != Type::GetParameter && command.type != Type::SetParameter &&
-            command.type != Type::SaveParameters) {
-            return Control::handleCommand(command);
-        }
-
         host_protocol::Response response{
             command.type,
             command.sequence,
@@ -344,22 +341,59 @@ namespace {
             false,
             false,
         };
-        if (command.type == Type::SaveParameters) {
-            if (!Control::isOutputStopped()) {
+        // Report the control outcome; on success echo the accepted value.
+        const auto reply = [&response](const MotorControl::result<>& outcome, float value) {
+            if (outcome) {
+                response.value = value;
+                return;
+            }
+            switch (outcome.error()) {
+                case MotorControl::Error::InvalidValue:
+                    response.result = Result::InvalidValue;
+                    break;
+                case MotorControl::Error::NotReady:
+                    response.result = Result::NotReady;
+                    break;
+                case MotorControl::Error::ModeConflict:
+                    response.result = Result::ModeConflict;
+                    break;
+                case MotorControl::Error::Hardware:
+                    response.result = Result::HardwareError;
+                    break;
+            }
+        };
+
+        if (command.type == Type::SetVoltage) {
+            reply(motor_control.setVoltage(command.value), command.value);
+        } else if (command.type == Type::SetTorque) {
+            reply(motor_control.setTorqueTarget(command.value), command.value);
+        } else if (command.type == Type::SetTorqueEnabled) {
+            if (command.argument > 1U) {
+                response.result = Result::InvalidValue;
+            } else if (command.argument == 0U) {
+                reply(motor_control.disableTorque(), 0.0f);
+            } else {
+                reply(motor_control.enableTorque(), 1.0f);
+            }
+        } else if (command.type == Type::GetState) {
+            response.value = motor_control.torqueTarget();
+        } else if (command.type == Type::SaveParameters) {
+            if (!motor_control.isOutputStopped()) {
                 response.result = Result::OutputActive;
-            } else if (const auto saved = storage.save(Control::parameters(), true); !saved) {
+            } else if (const auto saved = storage.save(motor_control.parameters(), true);
+                       !saved) {
                 app_diagnostics.last_storage_error = saved.error();
                 response.value = static_cast<float>(saved.error().status);
                 response.result = Result::StorageError;
             }
-        } else {
+        } else if (command.type == Type::GetParameter || command.type == Type::SetParameter) {
             const auto member = parameterMember(command.argument);
             if (!member) {
                 response.result = Result::InvalidValue;
             } else if (command.type == Type::GetParameter) {
-                response.value = Control::parameters().*(*member);
+                response.value = motor_control.parameters().*(*member);
             } else {
-                const auto& current = Control::parameters();
+                const auto& current = motor_control.parameters();
                 auto next = current;
                 next.*(*member) = command.value;
                 const bool noise_changed = next.process_noise != current.process_noise ||
@@ -370,15 +404,17 @@ namespace {
                             next.process_noise, next.measurement_noise))) {
                     response.result = Result::InvalidValue;
                 } else {
-                    Control::applyParameters(next);
+                    motor_control.applyParameters(next);
                     response.value = command.value;
                 }
             }
+        } else {
+            response.result = Result::InvalidValue;
         }
 
-        const auto flags = Control::flags();
-        response.torque_enabled = flags.torque_enabled;
-        response.feedback_valid = flags.feedback_valid;
+        const auto state = motor_control.state();
+        response.torque_enabled = state.mode == MotorControl::Mode::Torque;
+        response.feedback_valid = state.feedback_valid;
         return response;
     }
 
@@ -394,9 +430,9 @@ namespace {
 
         // SPI, conversion and filter faults stop the torque loop; manual voltage is unaffected.
         if (const auto sample = torque_sensor.poll(); !sample) {
-            Control::invalidateTorqueFeedback();
+            motor_control.invalidateTorqueFeedback();
         } else if (*sample) {
-            Control::updateTorqueFeedback(**sample);
+            motor_control.updateTorqueFeedback(**sample);
         }
     }
 
@@ -421,7 +457,8 @@ namespace {
             const auto outcome =
                 host.hasPendingResponse()
                     ? host.sendPendingResponse()
-                    : host.SendFeedback(Control::voltageFeedback(), Control::torqueFeedback());
+                    : host.SendFeedback(
+                          motor_control.voltageFeedback(), motor_control.torqueFeedback());
             if (!outcome) {
                 app_diagnostics.last_tx_error = outcome.error();
             }
