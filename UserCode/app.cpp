@@ -358,16 +358,24 @@ namespace {
     }
 
     // -------------------------------------------------------------------------
-    // Boot fault handling & rollback helpers
+    // Startup sequence
     // -------------------------------------------------------------------------
-    [[nodiscard]] bool tryInit(result<> (*step)()) {
-        if (const auto outcome = step(); !outcome) {
-            boot_diagnostics.failure = outcome.error();
-            return false;
-        }
-        return true;
-    }
+    // Run in order; the first failure stops the sequence. Order matters: the zero point needs
+    // the sensor, and the timers must not start before the PID and filter are configured.
+    constexpr std::array<result<> (*)(), 8> StartupSteps{
+        initParameters,
+        initSensor,
+        initAdc,
+        calibrateTorqueBias,
+        initHost,
+        initControl,
+        initTimers,
+        initTasks,
+    };
 
+    // -------------------------------------------------------------------------
+    // Boot fault reporting
+    // -------------------------------------------------------------------------
     std::uint8_t cleanupMask(const BootCleanup& cleanup) {
         return static_cast<std::uint8_t>(
             ((cleanup.terminate_torque != osOK) << 0U) | ((cleanup.stop_tim3 != HAL_OK) << 1U) |
@@ -403,16 +411,15 @@ namespace {
 extern "C" void Init(void*) {
     __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_1, 0U);
 
-    const bool ready = tryInit(initParameters) && tryInit(initSensor) && tryInit(initAdc) &&
-                       tryInit(calibrateTorqueBias) && tryInit(initHost) && tryInit(initControl) &&
-                       tryInit(initTimers) && tryInit(initTasks);
-
-    if (ready) {
-        tasks_ready.store(true, std::memory_order_release);
-    } else {
-        // No task has been released, so PWM has not been enabled even if rollback fails.
-        startup_cleanup.run();
-        reportBootFault();
+    for (const auto step : StartupSteps) {
+        if (const auto outcome = step(); !outcome) {
+            boot_diagnostics.failure = outcome.error();
+            // No task has been released, so PWM has not been enabled even if rollback fails.
+            startup_cleanup.run();
+            reportBootFault();
+            osThreadExit();
+        }
     }
+    tasks_ready.store(true, std::memory_order_release);
     osThreadExit();
 }
