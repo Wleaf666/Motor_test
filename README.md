@@ -87,7 +87,7 @@ FreeRTOS 调用 `app.cpp` 中的 `Init`，顺序执行启动流程并在返回�
 4. 初始化主机串口接收，配置两个 PID 与卡尔曼滤波器，启动 TIM2/TIM3 中断；此时 PWM 仍保持停止。
 5. 创建采样、发送任务，全部成功后发布就绪状态并退出 `Init`。两项任务使用独立的静态栈和控制块，栈仍为 1024 B 和 512 B，不从 arena 或 RTOS 堆分配。不改变任务周期或 CubeMX 配置。
 
-启动步骤用 `result`（`std::expected` 的类型别名）报告失败。调试器可以查看 `boot_diagnostics.failure` 的步骤和原始状态码（UART 另有子步骤），以及 `boot_diagnostics.cleanup` 中独立记录的回滚错误。启动失败时不放行业务任务，并尝试回收已启动的任务、定时器、UART RX、ADC DMA 和 ADS1220；清理失败不覆盖首个故障。PWM 在启动成功并收到合法命令前不会使能。
+启动步骤用 `result`（`std::expected` 的类型别名）报告失败。调试器可以查看 `boot_diagnostics.failure` 的步骤和原始状态码（UART 另有子步骤），以及 `boot_diagnostics.cleanup` 中独立记录的回滚错误。启动失败时不放行业务任务，并尝试回收已启动的任务、定时器、UART RX、ADC DMA 和 ADS1220：每个步骤取得资源后登记对应的清理动作，失败时按相反顺序执行；清理失败不覆盖首个故障。PWM 在启动成功并收到合法命令前不会使能。
 
 若应用初始化失败，回滚后 `Init` 用已由 CubeMX 配置的 USART3 直接发送 [`0x83` 启动故障帧](UserCode/HostCommunication/README.md#上行启动故障-83)，约每秒一次。它不依赖应用串口的接收回调、DMA 或业务任务；后连接上位机也能看到错误，故障路径不接受控制命令。最近一次发送结果可在 Ozone 查看 `boot_diagnostics.report_status`。若 USART3 未能初始化、链路本身故障，或程序还没进入 `Init`，仍需用调试器定位。
 
