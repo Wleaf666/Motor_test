@@ -18,7 +18,13 @@ namespace Torque {
     class TorqueSensor final {
     public:
         // Which part failed; status is in that part's domain (ADS1220::Status or osStatus_t).
-        enum class Stage : std::uint8_t { Init, SettleDelay, SampleDelay, Sample, Filter };
+        enum class Stage : std::uint8_t {
+            Init,
+            SettleDelay,
+            SampleDelay,
+            Sample,
+            Filter
+        };
 
         struct Error {
             Stage stage;

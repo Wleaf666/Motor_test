@@ -10,7 +10,11 @@ namespace {
     constexpr float TorquePerVolt = 0.5f; // Temporary calibration: N.m per volt.
     constexpr float TorqueVoltageMargin = 1.5f; // Extra PID correction headroom in volts.
 
-    enum class PwmOperation : std::uint8_t { None, Start, Stop };
+    enum class PwmOperation : std::uint8_t {
+        None,
+        Start,
+        Stop
+    };
 
     struct PwmError {
         PwmOperation operation = PwmOperation::None;
@@ -151,13 +155,11 @@ void MotorControl::torqueTick() {
         return;
     }
     // Bound before division so even a very large finite target cannot overflow.
-    const float feedforward =
-        std::min(torque_target_, MaxVoltage * TorquePerVolt) / TorquePerVolt;
+    const float feedforward = std::min(torque_target_, MaxVoltage * TorquePerVolt) / TorquePerVolt;
     const float voltage_limit = std::min(feedforward + TorqueVoltageMargin, MaxVoltage);
     torque_pid_.setOutputMax(voltage_limit);
     // Use the driver's feedforward and anti-windup, with unchanged discrete gains.
-    const float voltage = torque_pid_.calc(
-        torque_target_,
+    const float voltage = torque_pid_.calc(torque_target_,
         torque_feedback_.load(std::memory_order_relaxed),
         feedforward);
     if (!std::isfinite(voltage)) {
@@ -208,5 +210,5 @@ float MotorControl::torqueFeedback() const {
 
 bool MotorControl::isOutputStopped() const {
     return state().mode != Mode::Torque && pwm_stopped_ &&
-        voltage_target_.load(std::memory_order_relaxed) == 0.0f;
+           voltage_target_.load(std::memory_order_relaxed) == 0.0f;
 }

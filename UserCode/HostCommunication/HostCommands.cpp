@@ -43,8 +43,8 @@ namespace {
     }
 
     // On success echo the accepted value; on failure leave the value at zero.
-    void reply(const MotorControl::result<>& outcome, float value,
-        host_protocol::Response& response) {
+    void
+    reply(const MotorControl::result<>& outcome, float value, host_protocol::Response& response) {
         if (outcome) {
             response.value = value;
         } else {
@@ -113,8 +113,8 @@ host_protocol::Response HostCommands::handle(const host_protocol::Command& comma
     return response;
 }
 
-void HostCommands::handleParameter(
-    const host_protocol::Command& command, host_protocol::Response& response) {
+void HostCommands::handleParameter(const host_protocol::Command& command,
+    host_protocol::Response& response) {
     const auto member = parameterMember(command.argument);
     if (!member) {
         response.result = Result::InvalidValue;

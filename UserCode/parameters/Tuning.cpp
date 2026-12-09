@@ -47,8 +47,7 @@ namespace Torque {
         // Reconfiguring restarts the filter estimate, so only do it when Q or R changed.
         const bool noise_changed = next.process_noise != current_.process_noise ||
                                    next.measurement_noise != current_.measurement_noise;
-        if (noise_changed &&
-            !sensor_.configureFilter(next.process_noise, next.measurement_noise)) {
+        if (noise_changed && !sensor_.configureFilter(next.process_noise, next.measurement_noise)) {
             return std::unexpected(InvalidParameters{});
         }
         control_.applyParameters(next);

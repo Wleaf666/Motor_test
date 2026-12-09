@@ -335,11 +335,10 @@ namespace {
         for (;;) {
             // At 1 kHz the sender runs every 10 ms; responses take priority over telemetry.
             osDelay(10);
-            const auto outcome =
-                host.hasPendingResponse()
-                    ? host.sendPendingResponse()
-                    : host.SendFeedback(
-                          motor_control.voltageFeedback(), motor_control.torqueFeedback());
+            const auto outcome = host.hasPendingResponse()
+                                     ? host.sendPendingResponse()
+                                     : host.SendFeedback(motor_control.voltageFeedback(),
+                                           motor_control.torqueFeedback());
             if (!outcome) {
                 app_diagnostics.last_tx_error = outcome.error();
             }

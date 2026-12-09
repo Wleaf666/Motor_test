@@ -22,13 +22,17 @@ class MotorControl final {
 public:
     static constexpr float MaxVoltage = 18.0f;
 
-    enum class Mode : std::uint8_t { Stopped, Voltage, Torque };
+    enum class Mode : std::uint8_t {
+        Stopped,
+        Voltage,
+        Torque
+    };
 
     enum class Error : std::uint8_t {
         InvalidValue,
-        NotReady,     // Torque loop requested without valid torque feedback.
+        NotReady, // Torque loop requested without valid torque feedback.
         ModeConflict, // Non-zero voltage requested while the torque loop owns the output.
-        Hardware,     // PWM start/stop failed; detail is in control_diagnostics.pwm.
+        Hardware, // PWM start/stop failed; detail is in control_diagnostics.pwm.
     };
 
     template <class T = void>
