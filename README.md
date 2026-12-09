@@ -18,7 +18,8 @@
 | --- | --- |
 | `Motor_test.ioc` | CubeMX 外设、时钟、DMA、中断及 RTOS 配置 |
 | `Core/` | CubeMX 生成的初始化、IRQ 分发和 HAL/RTOS 配置 |
-| `UserCode/app.cpp`、`app.hpp` | 应用集成：FreeRTOS `Init` 入口、对象组装与外设句柄注入、启动与回滚、ISR 回调绑定、静态任务栈及采样/发送任务循环 |
+| `UserCode/app.cpp`、`app.hpp` | 应用入口：对象组装与外设句柄/板级参数注入、ISR 回调绑定、静态任务栈与采样/发送任务循环、启动步骤表及 FreeRTOS `Init` |
+| `UserCode/boot/` | 启动监督：首个失败记录（`boot_diagnostics`）、资源清理动作逆序回滚及 `0x83` 启动故障循环上报 |
 | `UserCode/control/MotorControl.*` | 双闭环控制类：持有 PID 和控制状态，运行电压内环、扭矩外环与 PWM 模式状态机（`Stopped/Voltage/Torque`）；PWM 定时器与通道由 `app.cpp` 构造时注入，不依赖通信协议 |
 | `UserCode/ADS1220/` | 外部 ADC 驱动及使用案例 |
 | `UserCode/HostCommunication/` | 上位机协议、CRC 校验和 UART DMA 收发；`HostCommands` 将命令翻译为控制/参数模块调用并映射应答码 |
@@ -164,7 +165,7 @@ cmake --build --preset Debug
 | 现象或需求 | 优先检查 |
 | --- | --- |
 | 调整电压范围、分压或 PID | `control/MotorControl.hpp` 的 `MaxVoltage`；`control/MotorControl.cpp` 的电压 PID 增益、`PwmCountMax` 与扭矩前馈比例；`app.cpp` 中 `voltage_sensor` 的参考电压与分压电阻；同步核对上位机允许范围 |
-| 扭矩比例或零点异常 | `torque/TorqueSensor.cpp` 的 `TorqueVoltageRange`、`TorqueRange`，`app.cpp` 的 `SensorConfig`、ADS1220 增益与参考电压；启动时是否有载荷 |
+| 扭矩比例或零点异常 | `torque/TorqueSensor.cpp` 的 `TorqueVoltageRange`、`TorqueRange`，`app.cpp` 中 `torque_sensor` 的 ADS1220 配置、增益与参考电压；启动时是否有载荷 |
 | 上位机收不到数据 | USART3 引脚、电平、115200 8N1、校准是否结束、UART/DMA IRQ 和回调注册开关 |
 | 控制命令无效 | CRC、帧类型、保留字段及 0～18 V 范围；坏帧会被丢弃，不修改目标 |
 | 反馈值长时间不变 | 查看 `update()`/HAL 状态和真实采样链路；应答提供 `feedback_valid`，但不携带数据龄期，不能据此替代传感器健康诊断 |
@@ -214,7 +215,7 @@ g++ -std=c++23 -Wall -Wextra -Werror -Itests/parameters -IUserCode/parameters -I
 以下运行真实应用代码，只有 HAL 和调度是模拟。两次独立进程用于验证上电读取已保存参数，而不是只检查同一对象的缓存；测试生成的 Flash 镜像在恢复校验后删除。
 
 ```text
-g++ -std=c++23 -Wall -Wextra -Werror -fno-pie -no-pie -Wl,--defsym=__torque_parameters_start=0x0801F000,--defsym=__torque_parameters_size=4096 -Itests/torque_application -IUserCode -IUserCode/HostCommunication -Ilibs/result/include -IModules/BasicComponents/protocol/UartRxSync -IModules/BasicComponents/memory/DMABuffer -IModules/BasicComponents/services/watchdog -IModules/BasicComponents/libs/utils/crc -IModules/BasicComponents/libs/control/pid_motor -IModules/BasicComponents/libs/math/EKF -IModules/BasicComponents/libs/math/LinearAlgebra -IModules/BasicComponents/utils tests/torque_application/application.cpp UserCode/control/MotorControl.cpp UserCode/torque/TorqueSensor.cpp UserCode/voltage/VoltageSensor.cpp UserCode/ADS1220/ADS1220.cpp UserCode/HostCommunication/HostCommunication.cpp UserCode/parameters/ParameterStorage.cpp UserCode/parameters/Tuning.cpp UserCode/HostCommunication/HostCommands.cpp Modules/BasicComponents/libs/control/pid_motor/pid_motor.cpp Modules/BasicComponents/services/watchdog/watchdog.cpp -o build/torque-application-test
+g++ -std=c++23 -Wall -Wextra -Werror -fno-pie -no-pie -Wl,--defsym=__torque_parameters_start=0x0801F000,--defsym=__torque_parameters_size=4096 -Itests/torque_application -IUserCode -IUserCode/HostCommunication -Ilibs/result/include -IModules/BasicComponents/protocol/UartRxSync -IModules/BasicComponents/memory/DMABuffer -IModules/BasicComponents/services/watchdog -IModules/BasicComponents/libs/utils/crc -IModules/BasicComponents/libs/control/pid_motor -IModules/BasicComponents/libs/math/EKF -IModules/BasicComponents/libs/math/LinearAlgebra -IModules/BasicComponents/utils tests/torque_application/application.cpp UserCode/control/MotorControl.cpp UserCode/torque/TorqueSensor.cpp UserCode/voltage/VoltageSensor.cpp UserCode/boot/Startup.cpp UserCode/ADS1220/ADS1220.cpp UserCode/HostCommunication/HostCommunication.cpp UserCode/parameters/ParameterStorage.cpp UserCode/parameters/Tuning.cpp UserCode/HostCommunication/HostCommands.cpp Modules/BasicComponents/libs/control/pid_motor/pid_motor.cpp Modules/BasicComponents/services/watchdog/watchdog.cpp -o build/torque-application-test
 ./build/torque-application-test --runtime-errors
 ./build/torque-application-test --exercise build/torque-application.flash
 ./build/torque-application-test --restore build/torque-application.flash

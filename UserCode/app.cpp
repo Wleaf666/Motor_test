@@ -1,8 +1,12 @@
+// Application entry: assembles the modules, binds them to this board's peripherals and decides
+// which context runs what. Control, measurement and command rules live in the modules.
+
 #include "app.hpp"
 
 #include "ADS1220/ADS1220.hpp"
 #include "HostCommunication/HostCommands.hpp"
 #include "HostCommunication/HostCommunication.hpp"
+#include "boot/Startup.hpp"
 #include "control/MotorControl.hpp"
 #include "parameters/ParameterStorage.hpp"
 #include "parameters/Tuning.hpp"
@@ -18,48 +22,14 @@
 #include "usart.h"
 #include <array>
 #include <atomic>
-#include <cstddef>
 #include <cstdint>
 #include <optional>
-#include <result/result.hpp>
 
 extern "C" std::uint8_t __torque_parameters_start[];
 extern "C" std::uint8_t __torque_parameters_size[];
 
 namespace {
     using host_protocol::BootStep;
-
-    constexpr ADS1220::Config SensorConfig{
-        .data_rate = ADS1220::DataRate::Normal20,
-        .filter = ADS1220::FirFilter::Reject50And60,
-    };
-
-    struct BootFailure {
-        BootStep step = BootStep::None;
-        // The stage identifies the domain of the original status code.
-        std::int32_t status = 0;
-        HostCommunication::InitStep uart_step = HostCommunication::InitStep::None;
-    };
-
-    template <class T = void>
-    using result = ::result::Result<BootFailure, T>;
-
-    struct BootCleanup {
-        osStatus_t terminate_torque = osOK;
-        HAL_StatusTypeDef stop_tim3 = HAL_OK;
-        HAL_StatusTypeDef stop_tim2 = HAL_OK;
-        HAL_StatusTypeDef unregister_tim3 = HAL_OK;
-        HAL_StatusTypeDef unregister_tim2 = HAL_OK;
-        HAL_StatusTypeDef abort_uart_rx = HAL_OK;
-        HAL_StatusTypeDef stop_adc_dma = HAL_OK;
-        ADS1220::Status power_down_ads = ADS1220::Status::Ok;
-    };
-
-    struct BootDiagnostics {
-        BootFailure failure;
-        BootCleanup cleanup;
-        HAL_StatusTypeDef report_status = HAL_OK;
-    };
 
     // Last runtime faults remain visible in the debugger across later successful cycles.
     struct AppDiagnostics {
@@ -69,80 +39,22 @@ namespace {
     };
 } // namespace
 
-// Stable debugger symbols; not part of the runtime API.
+// Stable debugger symbol; not part of the runtime API.
 extern "C" {
-    constinit BootDiagnostics boot_diagnostics{};
     constinit AppDiagnostics app_diagnostics{};
 }
 
 namespace {
-    // Each startup step registers the undo action for a resource right after acquiring it.
-    // On failure the actions run in reverse order, so only acquired resources are released.
-    class StartupCleanup final {
-    public:
-        using Action = void (*)();
-
-        void push(Action action) {
-            // Capacity covers every registration below; raise it when adding a step.
-            if (count_ < actions_.size()) {
-                actions_[count_++] = action;
-            }
-        }
-
-        void run() {
-            while (count_ > 0) {
-                actions_[--count_]();
-            }
-        }
-
-    private:
-        std::array<Action, 8> actions_{};
-        std::size_t count_ = 0;
-    };
-
-    constinit StartupCleanup startup_cleanup{};
-
     // -------------------------------------------------------------------------
-    // Torque sensor module
+    // Modules bound to this board
     // -------------------------------------------------------------------------
-    Torque::TorqueSensor torque_sensor{&hspi1, SensorConfig};
+    // ADS1220 on SPI1: AIN0-AIN1, gain 128, external 5 V reference.
+    Torque::TorqueSensor torque_sensor{&hspi1,
+        {
+            .data_rate = ADS1220::DataRate::Normal20,
+            .filter = ADS1220::FirFilter::Reject50And60,
+        }};
 
-    // Map the sensor's own failure stage to the stable boot-fault wire identifier.
-    [[nodiscard]] BootFailure sensorBootFailure(const Torque::TorqueSensor::Error& error) {
-        using Stage = Torque::TorqueSensor::Stage;
-        switch (error.stage) {
-            case Stage::Init:
-                return {BootStep::InitializeAds, error.status};
-            case Stage::SettleDelay:
-                return {BootStep::BiasSettlingDelay, error.status};
-            case Stage::SampleDelay:
-                return {BootStep::BiasSampleDelay, error.status};
-            case Stage::Sample:
-            case Stage::Filter:
-                break;
-        }
-        return {BootStep::BiasSample, error.status};
-    }
-
-    [[nodiscard]] result<> initSensor() {
-        if (const auto outcome = torque_sensor.init(); !outcome) {
-            return std::unexpected(sensorBootFailure(outcome.error()));
-        }
-        startup_cleanup.push(
-            [] { boot_diagnostics.cleanup.power_down_ads = torque_sensor.powerDown(); });
-        return {};
-    }
-
-    [[nodiscard]] result<> calibrateTorqueBias() {
-        if (const auto outcome = torque_sensor.calibrateZero(); !outcome) {
-            return std::unexpected(sensorBootFailure(outcome.error()));
-        }
-        return {};
-    }
-
-    // -------------------------------------------------------------------------
-    // Output voltage module
-    // -------------------------------------------------------------------------
     // ADC2 scan: rank 1 PB2 auxiliary, rank 2 PB15 output divider 82 k / 10 k.
     VoltageSensor voltage_sensor{&hadc2,
         {
@@ -151,46 +63,23 @@ namespace {
             .divider_bottom = 10.0f,
         }};
 
-    [[nodiscard]] result<> initAdc() {
-        if (const auto status = voltage_sensor.calibrate(); status != HAL_OK) {
-            return std::unexpected(
-                BootFailure{BootStep::CalibrateAdc, static_cast<std::int32_t>(status)});
-        }
-        // STM32G4 can start conversion even when the DMA start fails, so register the stop
-        // before attempting the start.
-        startup_cleanup.push([] { boot_diagnostics.cleanup.stop_adc_dma = voltage_sensor.stop(); });
-        if (const auto status = voltage_sensor.start(); status != HAL_OK) {
-            return std::unexpected(
-                BootFailure{BootStep::StartAdcDma, static_cast<std::int32_t>(status)});
-        }
-        return {};
-    }
-
-    // -------------------------------------------------------------------------
-    // Host communication module
-    // -------------------------------------------------------------------------
-    HostCommunication host{&huart3, MotorControl::MaxVoltage};
-
-    [[nodiscard]] result<> initHost() {
-        if (const auto outcome = host.Init(); !outcome) {
-            boot_diagnostics.cleanup.abort_uart_rx = outcome.error().abort_status;
-            return std::unexpected(BootFailure{
-                BootStep::InitializeHost,
-                static_cast<std::int32_t>(outcome.error().hal_status),
-                outcome.error().step,
-            });
-        }
-        startup_cleanup.push(
-            [] { boot_diagnostics.cleanup.abort_uart_rx = host.abortStartupReceive(); });
-        return {};
-    }
-
-    // -------------------------------------------------------------------------
-    // Control & timer callbacks module
-    // -------------------------------------------------------------------------
     // PWM output: TIM1 CH1 (PA8), 20 kHz carrier.
     MotorControl motor_control{&htim1, TIM_CHANNEL_1};
 
+    // Host link: USART3, 115200 8N1, RX/TX DMA.
+    HostCommunication host{&huart3, MotorControl::MaxVoltage};
+
+    // Linker-reserved last two Flash pages; the storage verifies the layout itself.
+    Torque::ParameterStorage storage{
+        reinterpret_cast<std::uintptr_t>(__torque_parameters_start),
+        reinterpret_cast<std::uintptr_t>(__torque_parameters_size),
+    };
+    Torque::Tuning tuning{storage, motor_control, torque_sensor};
+    HostCommands commands{motor_control, tuning};
+
+    // -------------------------------------------------------------------------
+    // Timer interrupts
+    // -------------------------------------------------------------------------
     // TIM2 更新中断回调（10 kHz，72 MHz / 36 / 200）：电压内环控制。
     void tim2VoltageCallback(TIM_HandleTypeDef*) {
         motor_control.voltageTick(voltage_sensor.outputVoltage());
@@ -202,68 +91,7 @@ namespace {
     }
 
     // -------------------------------------------------------------------------
-    // Parameters module
-    // -------------------------------------------------------------------------
-    // Linker-reserved last two Flash pages; the storage verifies the layout itself.
-    Torque::ParameterStorage storage{
-        reinterpret_cast<std::uintptr_t>(__torque_parameters_start),
-        reinterpret_cast<std::uintptr_t>(__torque_parameters_size),
-    };
-    Torque::Tuning tuning{storage, motor_control, torque_sensor};
-
-    [[nodiscard]] result<> initParameters() {
-        if (const auto loaded = tuning.load(); !loaded) {
-            return std::unexpected(
-                BootFailure{BootStep::LoadParameters, static_cast<std::int32_t>(loaded.error())});
-        }
-        return {};
-    }
-
-    [[nodiscard]] result<> initControl() {
-        if (const auto configured = tuning.configure(); !configured) {
-            return std::unexpected(BootFailure{BootStep::ConfigureFilter});
-        }
-        return {};
-    }
-
-    [[nodiscard]] result<> initTimers() {
-        if (const auto status =
-                HAL_TIM_RegisterCallback(&htim2, HAL_TIM_PERIOD_ELAPSED_CB_ID, tim2VoltageCallback);
-            status != HAL_OK) {
-            return std::unexpected(
-                BootFailure{BootStep::RegisterTim2, static_cast<std::int32_t>(status)});
-        }
-        startup_cleanup.push([] {
-            boot_diagnostics.cleanup.unregister_tim2 =
-                HAL_TIM_UnRegisterCallback(&htim2, HAL_TIM_PERIOD_ELAPSED_CB_ID);
-        });
-        if (const auto status =
-                HAL_TIM_RegisterCallback(&htim3, HAL_TIM_PERIOD_ELAPSED_CB_ID, tim3TorqueCallback);
-            status != HAL_OK) {
-            return std::unexpected(
-                BootFailure{BootStep::RegisterTim3, static_cast<std::int32_t>(status)});
-        }
-        startup_cleanup.push([] {
-            boot_diagnostics.cleanup.unregister_tim3 =
-                HAL_TIM_UnRegisterCallback(&htim3, HAL_TIM_PERIOD_ELAPSED_CB_ID);
-        });
-        if (const auto status = HAL_TIM_Base_Start_IT(&htim2); status != HAL_OK) {
-            return std::unexpected(
-                BootFailure{BootStep::StartTim2, static_cast<std::int32_t>(status)});
-        }
-        startup_cleanup.push(
-            [] { boot_diagnostics.cleanup.stop_tim2 = HAL_TIM_Base_Stop_IT(&htim2); });
-        if (const auto status = HAL_TIM_Base_Start_IT(&htim3); status != HAL_OK) {
-            return std::unexpected(
-                BootFailure{BootStep::StartTim3, static_cast<std::int32_t>(status)});
-        }
-        startup_cleanup.push(
-            [] { boot_diagnostics.cleanup.stop_tim3 = HAL_TIM_Base_Stop_IT(&htim3); });
-        return {};
-    }
-
-    // -------------------------------------------------------------------------
-    // Runtime tasks & command orchestration module
+    // Tasks
     // -------------------------------------------------------------------------
     static_assert(std::atomic<bool>::is_always_lock_free);
     std::atomic<bool> tasks_ready{false};
@@ -292,8 +120,6 @@ namespace {
         .stack_mem = host_stack,
         .stack_size = sizeof(host_stack),
     };
-
-    HostCommands commands{motor_control, tuning};
 
     void sampleOnce() {
         if (const auto command = host.takeCommand()) {
@@ -341,67 +167,121 @@ namespace {
         }
     }
 
-    [[nodiscard]] result<> initTasks() {
-        const auto sample = osThreadNew(sampleTask, nullptr, &torque_attributes);
-        if (sample == nullptr) {
-            return std::unexpected(BootFailure{BootStep::CreateTorqueTask});
-        }
-        if (osThreadNew(transmitTask, nullptr, &host_attributes) == nullptr) {
-            boot_diagnostics.cleanup.terminate_torque = osThreadTerminate(sample);
-            return std::unexpected(BootFailure{BootStep::CreateHostTask});
+    // -------------------------------------------------------------------------
+    // Startup steps: each acquires one group of resources and registers their undo actions
+    // -------------------------------------------------------------------------
+    [[nodiscard]] boot::result<> initParameters() {
+        if (const auto loaded = tuning.load(); !loaded) {
+            return boot::fail(BootStep::LoadParameters, static_cast<std::int32_t>(loaded.error()));
         }
         return {};
     }
 
-    // -------------------------------------------------------------------------
-    // Startup sequence
-    // -------------------------------------------------------------------------
+    [[nodiscard]] boot::result<> initSensor() {
+        if (const auto outcome = torque_sensor.init(); !outcome) {
+            return boot::fail(outcome.error());
+        }
+        boot::onRollback(
+            [] { boot_diagnostics.cleanup.power_down_ads = torque_sensor.powerDown(); });
+        return {};
+    }
+
+    [[nodiscard]] boot::result<> initAdc() {
+        if (const auto status = voltage_sensor.calibrate(); status != HAL_OK) {
+            return boot::fail(BootStep::CalibrateAdc, status);
+        }
+        // STM32G4 can start conversion even when the DMA start fails, so register the stop
+        // before attempting the start.
+        boot::onRollback([] { boot_diagnostics.cleanup.stop_adc_dma = voltage_sensor.stop(); });
+        if (const auto status = voltage_sensor.start(); status != HAL_OK) {
+            return boot::fail(BootStep::StartAdcDma, status);
+        }
+        return {};
+    }
+
+    // Blocks about 3 s; the sensor must be unloaded.
+    [[nodiscard]] boot::result<> calibrateTorqueZero() {
+        if (const auto outcome = torque_sensor.calibrateZero(); !outcome) {
+            return boot::fail(outcome.error());
+        }
+        return {};
+    }
+
+    [[nodiscard]] boot::result<> initHost() {
+        if (const auto outcome = host.Init(); !outcome) {
+            boot_diagnostics.cleanup.abort_uart_rx = outcome.error().abort_status;
+            return std::unexpected(boot::Failure{
+                BootStep::InitializeHost,
+                outcome.error().hal_status,
+                outcome.error().step,
+            });
+        }
+        boot::onRollback(
+            [] { boot_diagnostics.cleanup.abort_uart_rx = host.abortStartupReceive(); });
+        return {};
+    }
+
+    [[nodiscard]] boot::result<> initControl() {
+        if (const auto configured = tuning.configure(); !configured) {
+            return boot::fail(BootStep::ConfigureFilter);
+        }
+        return {};
+    }
+
+    [[nodiscard]] boot::result<> initTimers() {
+        if (const auto status =
+                HAL_TIM_RegisterCallback(&htim2, HAL_TIM_PERIOD_ELAPSED_CB_ID, tim2VoltageCallback);
+            status != HAL_OK) {
+            return boot::fail(BootStep::RegisterTim2, status);
+        }
+        boot::onRollback([] {
+            boot_diagnostics.cleanup.unregister_tim2 =
+                HAL_TIM_UnRegisterCallback(&htim2, HAL_TIM_PERIOD_ELAPSED_CB_ID);
+        });
+        if (const auto status =
+                HAL_TIM_RegisterCallback(&htim3, HAL_TIM_PERIOD_ELAPSED_CB_ID, tim3TorqueCallback);
+            status != HAL_OK) {
+            return boot::fail(BootStep::RegisterTim3, status);
+        }
+        boot::onRollback([] {
+            boot_diagnostics.cleanup.unregister_tim3 =
+                HAL_TIM_UnRegisterCallback(&htim3, HAL_TIM_PERIOD_ELAPSED_CB_ID);
+        });
+        if (const auto status = HAL_TIM_Base_Start_IT(&htim2); status != HAL_OK) {
+            return boot::fail(BootStep::StartTim2, status);
+        }
+        boot::onRollback([] { boot_diagnostics.cleanup.stop_tim2 = HAL_TIM_Base_Stop_IT(&htim2); });
+        if (const auto status = HAL_TIM_Base_Start_IT(&htim3); status != HAL_OK) {
+            return boot::fail(BootStep::StartTim3, status);
+        }
+        boot::onRollback([] { boot_diagnostics.cleanup.stop_tim3 = HAL_TIM_Base_Stop_IT(&htim3); });
+        return {};
+    }
+
+    [[nodiscard]] boot::result<> initTasks() {
+        const auto sample = osThreadNew(sampleTask, nullptr, &torque_attributes);
+        if (sample == nullptr) {
+            return boot::fail(BootStep::CreateTorqueTask);
+        }
+        if (osThreadNew(transmitTask, nullptr, &host_attributes) == nullptr) {
+            boot_diagnostics.cleanup.terminate_torque = osThreadTerminate(sample);
+            return boot::fail(BootStep::CreateHostTask);
+        }
+        return {};
+    }
+
     // Run in order; the first failure stops the sequence. Order matters: the zero point needs
     // the sensor, and the timers must not start before the PID and filter are configured.
-    constexpr std::array<result<> (*)(), 8> StartupSteps{
+    constexpr std::array<boot::result<> (*)(), 8> StartupSteps{
         initParameters,
         initSensor,
         initAdc,
-        calibrateTorqueBias,
+        calibrateTorqueZero,
         initHost,
         initControl,
         initTimers,
         initTasks,
     };
-
-    // -------------------------------------------------------------------------
-    // Boot fault reporting
-    // -------------------------------------------------------------------------
-    std::uint8_t cleanupMask(const BootCleanup& cleanup) {
-        return static_cast<std::uint8_t>(
-            ((cleanup.terminate_torque != osOK) << 0U) | ((cleanup.stop_tim3 != HAL_OK) << 1U) |
-            ((cleanup.stop_tim2 != HAL_OK) << 2U) | ((cleanup.unregister_tim3 != HAL_OK) << 3U) |
-            ((cleanup.unregister_tim2 != HAL_OK) << 4U) |
-            ((cleanup.abort_uart_rx != HAL_OK) << 5U) | ((cleanup.stop_adc_dma != HAL_OK) << 6U) |
-            ((cleanup.power_down_ads != ADS1220::Status::Ok) << 7U));
-    }
-
-    void reportBootFault() {
-        const auto& failure = boot_diagnostics.failure;
-        host_protocol::Frame frame;
-        host_protocol::encodeBootFault(failure.step,
-            static_cast<std::uint8_t>(failure.uart_step),
-            cleanupMask(boot_diagnostics.cleanup),
-            failure.status,
-            frame);
-        const auto interval = osKernelGetTickFreq();
-
-        // CubeMX has initialized USART3. No application TX task is allowed to run, so
-        // polling TX is independent of the driver's RX state and DMA callbacks.
-        for (;;) {
-            boot_diagnostics.report_status =
-                HAL_UART_Transmit(&huart3, frame.data(), frame.size(), 20U);
-            // Repeat for an operator who connects after the failure. Never spin if delay fails.
-            if (osDelay(interval) != osOK) {
-                return;
-            }
-        }
-    }
 } // namespace
 
 extern "C" void Init(void*) {
@@ -409,10 +289,8 @@ extern "C" void Init(void*) {
 
     for (const auto step : StartupSteps) {
         if (const auto outcome = step(); !outcome) {
-            boot_diagnostics.failure = outcome.error();
             // No task has been released, so PWM has not been enabled even if rollback fails.
-            startup_cleanup.run();
-            reportBootFault();
+            boot::handleFailure(outcome.error(), &huart3);
             osThreadExit();
         }
     }
